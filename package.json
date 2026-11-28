@@ -1,0 +1,234 @@
+{
+  "name": "vibelog",
+  "displayName": "VibeLog",
+  "description": "Local-first session telemetry, redaction, analytics, and retrospective coach for VS Code and Antigravity IDE.",
+  "version": "0.1.0",
+  "publisher": "vibelog-local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In untrusted workspaces, VibeLog skips workspace config (.vibelog/config.json), disables git/MCP hooks, and does not write workspace files."
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "vibelog.startSession",
+        "title": "VibeLog: Start Session"
+      },
+      {
+        "command": "vibelog.endSession",
+        "title": "VibeLog: End Session"
+      },
+      {
+        "command": "vibelog.analyzeWorkspace",
+        "title": "VibeLog: Analyze Telemetry"
+      },
+      {
+        "command": "vibelog.migrateLegacy",
+        "title": "VibeLog: Migrate Legacy Log"
+      },
+      {
+        "command": "vibelog.scanLegacySecrets",
+        "title": "VibeLog: Scan Legacy Log for Secrets"
+      },
+      {
+        "command": "vibelog.validateConfig",
+        "title": "VibeLog: Validate Configuration"
+      },
+      {
+        "command": "vibelog.proposeGitignore",
+        "title": "VibeLog: Add .vibelog/ to .gitignore"
+      }
+    ],
+    "configuration": {
+      "title": "VibeLog",
+      "properties": {
+        "vibelog.capture.mcpEnabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Allow the local VibeLog MCP server tool to append redacted session entries. User/application scope only."
+        },
+        "vibelog.capture.autoCaptureEnabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Allow automatic capture hooks when explicitly triggered. User/application scope only."
+        },
+        "vibelog.scoring.worked": {
+          "type": "number",
+          "default": 80,
+          "minimum": 0,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Base score for entries rated 'worked'."
+        },
+        "vibelog.scoring.partly": {
+          "type": "number",
+          "default": 50,
+          "minimum": 0,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Base score for entries rated 'partly'."
+        },
+        "vibelog.scoring.failed": {
+          "type": "number",
+          "default": 20,
+          "minimum": 0,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Base score for entries rated 'failed'."
+        },
+        "vibelog.scoring.retryPenalty": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Score penalty per detected retry."
+        },
+        "vibelog.scoring.errorFixedBonusPerError": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Score bonus per fixed error diagnostic."
+        },
+        "vibelog.scoring.errorFixedCap": {
+          "type": "number",
+          "default": 20,
+          "minimum": 0,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Maximum total score bonus from fixed errors."
+        },
+        "vibelog.scoring.errorAddedPenaltyPerError": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Score penalty per newly added error diagnostic."
+        },
+        "vibelog.scoring.errorAddedCap": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Maximum total score penalty from added errors."
+        },
+        "vibelog.detectors.retryJaccardThreshold": {
+          "type": "number",
+          "default": 0.7,
+          "minimum": 0.01,
+          "maximum": 1,
+          "scope": "resource",
+          "description": "Minimum token Jaccard similarity to flag a prompt as a retry."
+        },
+        "vibelog.detectors.retryWindowMinutes": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 1440,
+          "scope": "resource",
+          "description": "Maximum minutes between entries to detect a retry chain."
+        },
+        "vibelog.detectors.retryPrefixChars": {
+          "type": "integer",
+          "default": 2000,
+          "minimum": 50,
+          "maximum": 100000,
+          "scope": "resource",
+          "description": "Maximum leading prompt characters inspected for retry similarity."
+        },
+        "vibelog.detectors.vaguePromptChars": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 1000,
+          "scope": "resource",
+          "description": "Character threshold below which prompts are flagged as vague."
+        },
+        "vibelog.analytics.rollingWindowDays": {
+          "type": "integer",
+          "default": 7,
+          "minimum": 1,
+          "maximum": 90,
+          "scope": "resource",
+          "description": "Calendar day window size for rolling average and regression alerts."
+        },
+        "vibelog.analytics.minWindowEntries": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Minimum entries required per window before triggering regression alerts."
+        },
+        "vibelog.analytics.alertDropThreshold": {
+          "type": "number",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Minimum score drop across rolling windows required to trigger a regression alert."
+        },
+        "vibelog.analytics.minLessonsEntriesPerSide": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 100,
+          "scope": "resource",
+          "description": "Minimum entries required before and after a LESSONS.md version marker."
+        },
+        "vibelog.redaction.customPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "description": "Additional custom regex strings run inside an isolated worker thread to redact incoming text."
+        },
+        "vibelog.redaction.workerTimeoutMs": {
+          "type": "integer",
+          "default": 250,
+          "minimum": 10,
+          "maximum": 5000,
+          "scope": "resource",
+          "description": "Per-rule timeout (ms) for custom redaction regex execution."
+        },
+        "vibelog.ui.theme": {
+          "type": "string",
+          "enum": [
+            "light-editorial",
+            "ide-sync",
+            "print-ready"
+          ],
+          "default": "light-editorial",
+          "scope": "resource",
+          "description": "Dashboard and chart rendering theme."
+        }
+      }
+    }
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}
