@@ -6,6 +6,31 @@ const path = require('node:path');
 const { withWriteLock } = require('./lock');
 const { createClock } = require('./time');
 
+const LESSON_VERSION_HEADER_RE =
+  /<!--\s*vibelog-lesson-version:\s*(vibelog-lesson-[a-f0-9]+)\s*-->/i;
+
+async function readActiveLessonVersion(workspaceRoot) {
+  if (!workspaceRoot || typeof workspaceRoot !== 'string') {
+    return null;
+  }
+  const lessonsPath = path.join(workspaceRoot, '.vibelog', 'LESSONS.md');
+  let content;
+  try {
+    content = await fs.readFile(lessonsPath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+  const match = LESSON_VERSION_HEADER_RE.exec(content);
+  if (match) {
+    return match[1];
+  }
+  const digest = crypto.createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 12);
+  return `vibelog-lesson-${digest}`;
+}
+
 const SCHEMA_VERSION = 1;
 const VALID_EVENT_TYPES = new Set([
   'session_start',
@@ -551,6 +576,13 @@ async function appendEntry(workspaceRoot, input, deps) {
   const ts = input.timestamp || clock.nowIso();
   const eventType = VALID_EVENT_TYPES.has(input.event_type) ? input.event_type : 'session_end';
 
+  let resolvedLessonVersion = null;
+  if (typeof input.lesson_version === 'string') {
+    resolvedLessonVersion = input.lesson_version;
+  } else if (input.lesson_version === undefined && eventType !== 'migration') {
+    resolvedLessonVersion = await readActiveLessonVersion(workspaceRoot);
+  }
+
   const record = {
     schema_version: SCHEMA_VERSION,
     entry_id: entryId,
@@ -583,8 +615,8 @@ async function appendEntry(workspaceRoot, input, deps) {
       retry: Boolean(input.flags && input.flags.retry),
     },
     tags: redacted.tags,
-    lesson_version: typeof input.lesson_version === 'string' ? input.lesson_version : null,
-    screenshot_paths: normalizeStringArray(input.screenshot_paths),
+    lesson_version: resolvedLessonVersion,
+    screenshot_paths: normalizeStringArray(input.screenshot_paths, true),
   };
 
   await fs.mkdir(vibelogDir, { recursive: true });
@@ -766,6 +798,7 @@ module.exports = {
   normalizeIde,
   normalizeModel,
   normalizeRating,
+  readActiveLessonVersion,
   readEntries,
   readRawTelemetryRecords,
   replayTelemetryRecords,

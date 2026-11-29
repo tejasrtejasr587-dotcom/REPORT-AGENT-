@@ -141,3 +141,45 @@ test('individual chart exports produce deterministic outputs identical to render
   assert.equal(renderErrorDeltaHistogramChart(analysis), all.errorDeltaHistogram);
   assert.equal(renderHourIdeHeatmapChart(analysis), all.hourIdeHeatmap);
 });
+
+test('waterfall.svg renders cleanly when clamp_adjustment is non-zero (positive and negative)', () => {
+  // Positive clamp_adjustment: failed(20) - 30 added errors = -10 -> clamped to 0 (+10.0)
+  const posClampAnalysis = analyzeEntries(
+    [
+      {
+        entry_id: 'clamp-pos',
+        timestamp: '2026-11-28T10:00:00+05:30',
+        prompt: 'Test positive clamp adjustment rendering cleanly',
+        rating: 'failed',
+        diagnostics: { errors_fixed: 0, errors_added: 10, error_codes_added: ['E1'] },
+      },
+    ],
+    DEFAULT_CONFIG
+  );
+  const posSvg = renderWaterfallChart(posClampAnalysis);
+  assertValidSafeSvg(posSvg, 'waterfall-positive-clamp');
+  assert.ok(posSvg.includes('+10.0'));
+  assert.ok(posSvg.includes('Clamp'));
+
+  // Negative clamp_adjustment: custom worked=90 + 16 fixed = 106 -> clamped to 100 (-6.0)
+  const negClampConfig = {
+    ...DEFAULT_CONFIG,
+    scoring: { ...DEFAULT_CONFIG.scoring, worked: 90 },
+  };
+  const negClampAnalysis = analyzeEntries(
+    [
+      {
+        entry_id: 'clamp-neg',
+        timestamp: '2026-11-28T11:00:00+05:30',
+        prompt: 'Test negative clamp adjustment rendering cleanly',
+        rating: 'worked',
+        diagnostics: { errors_fixed: 8, errors_added: 0, error_codes_added: [] },
+      },
+    ],
+    negClampConfig
+  );
+  const negSvg = renderWaterfallChart(negClampAnalysis);
+  assertValidSafeSvg(negSvg, 'waterfall-negative-clamp');
+  assert.ok(negSvg.includes('-6.0'));
+  assert.ok(negSvg.includes('Clamp'));
+});

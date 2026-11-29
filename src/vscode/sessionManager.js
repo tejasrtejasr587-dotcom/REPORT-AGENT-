@@ -5,20 +5,13 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { analyzeEntries, jaccardSimilarity, scoreEntry, tokenizeForRetry } = require('../core/analyzer');
 const { diffDiagnosticSnapshots, normalizeRelativePath } = require('../core/diagnostics');
-const { appendEntry, readEntries } = require('../core/telemetry');
+const { appendEntry, readActiveLessonVersion, readEntries } = require('../core/telemetry');
 const { createClock, parseIsoWithOffset } = require('../core/time');
 
 const ACTIVE_SESSION_KEY = 'vibelog.activeSession';
 
 async function detectActiveLessonVersion(workspaceRoot) {
-  if (!workspaceRoot) return null;
-  const lessonsPath = path.join(workspaceRoot, '.vibelog', 'LESSONS.md');
-  try {
-    const stat = await fs.stat(lessonsPath);
-    return `lessons_${Math.trunc(stat.mtimeMs)}`;
-  } catch {
-    return null;
-  }
+  return readActiveLessonVersion(workspaceRoot);
 }
 
 /**

@@ -4,14 +4,19 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { analyzeEntries } = require('../core/analyzer');
+const { SUPPORTED_QUESTIONS, askCoach } = require('../core/coach');
+const { applyCompoundChanges, previewCompoundChanges } = require('../core/compounder');
 const { resolveConfig } = require('../core/config');
+const { exportReportBundle } = require('../core/export');
 const { migrateLegacyLog } = require('../core/migration');
 const { createRedactor, scanTextForSecrets } = require('../core/redactor');
 const { getTelemetryPaths, readEntries } = require('../core/telemetry');
 const { createClock } = require('../core/time');
+const { applyMcpConfigEdit, previewMcpConfigEdit } = require('../mcp/server');
 const { collectDiagnosticsSnapshot } = require('./diagnosticsSnapshot');
 const { captureGitEnd, captureGitStart } = require('./gitSnapshot');
 const { createSessionManager } = require('./sessionManager');
+const { createDashboardController } = require('./webviewPanel');
 
 const activeRedactors = new Set();
 
@@ -131,6 +136,13 @@ function activate(context) {
     captureGitEnd,
     collectDiagnosticsSnapshot,
     detectIde,
+  });
+
+  const dashboardController = createDashboardController({
+    getWorkspaceRoot: getPrimaryWorkspaceRoot,
+    getResolvedConfig: () => currentResolved,
+    outputChannel,
+    clock,
   });
 
   function refreshConfig(notifyWarnings = true) {
@@ -410,10 +422,158 @@ function activate(context) {
     }
   }
 
+  async function runExportBundle() {
+    if (!vscode.workspace.isTrusted) {
+      vscode.window.showWarningMessage(
+        'VibeLog cannot export workspace report bundles in an untrusted workspace.'
+      );
+      return;
+    }
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    if (!workspaceRoot) {
+      vscode.window.showWarningMessage('VibeLog: Open a folder workspace first.');
+      return;
+    }
+    refreshConfig(false);
+    const entries = await readEntries(workspaceRoot);
+    const result = await exportReportBundle(workspaceRoot, entries, currentResolved.config, {
+      clock,
+    });
+    vscode.window.showInformationMessage(
+      `VibeLog exported report bundle (${result.writtenFiles.length} files) to ${result.bundleDir}`
+    );
+  }
+
+  async function runAskCoach() {
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    if (!workspaceRoot) {
+      vscode.window.showWarningMessage('VibeLog: Open a folder workspace first.');
+      return;
+    }
+    refreshConfig(false);
+    const picked = await vscode.window.showQuickPick(
+      [...SUPPORTED_QUESTIONS, 'Enter custom question...'],
+      { placeHolder: 'Ask your VibeLog telemetry (deterministic, evidence-cited)' }
+    );
+    if (!picked) {
+      return;
+    }
+    let question = picked;
+    if (picked === 'Enter custom question...') {
+      const custom = await vscode.window.showInputBox({
+        prompt: 'Enter analytical question for VibeLog Coach',
+        placeHolder: SUPPORTED_QUESTIONS[0],
+      });
+      if (!custom) return;
+      question = custom;
+    }
+    const entries = await readEntries(workspaceRoot);
+    const res = askCoach(question, entries, currentResolved.config);
+    outputChannel.appendLine(`[coach] Q: ${question}`);
+    outputChannel.appendLine(`[coach] Status: ${res.status}`);
+    outputChannel.appendLine(`[coach] A: ${res.answer}`);
+    outputChannel.show(true);
+    vscode.window.showInformationMessage(res.answer.slice(0, 240));
+  }
+
+  async function runCompoundLessons() {
+    if (!vscode.workspace.isTrusted) {
+      vscode.window.showWarningMessage(
+        'VibeLog cannot compound LESSONS.md or AGENTS.md in an untrusted workspace.'
+      );
+      return;
+    }
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    if (!workspaceRoot) {
+      vscode.window.showWarningMessage('VibeLog: Open a folder workspace first.');
+      return;
+    }
+    refreshConfig(false);
+    const entries = await readEntries(workspaceRoot);
+    try {
+      const preview = await previewCompoundChanges(
+        workspaceRoot,
+        entries,
+        currentResolved.config
+      );
+      outputChannel.appendLine(`[compounder] Proposed lesson_version: ${preview.lessonVersion}`);
+      outputChannel.appendLine(preview.agentsDiff);
+      outputChannel.show(true);
+
+      const choice = await vscode.window.showInformationMessage(
+        `Update .vibelog/LESSONS.md and the managed VIBELOG block in AGENTS.md? Review diff in VibeLog output first.`,
+        { modal: true },
+        'Approve & Apply'
+      );
+      if (choice !== 'Approve & Apply') {
+        return;
+      }
+      const applied = await applyCompoundChanges(workspaceRoot, preview, {
+        approved: true,
+        isTrusted: vscode.workspace.isTrusted,
+      });
+      vscode.window.showInformationMessage(
+        `VibeLog compounded lessons (${applied.lessonVersion}) to LESSONS.md and AGENTS.md.`
+      );
+    } catch (err) {
+      outputChannel.appendLine(`[compounder-error] ${err.message}`);
+      vscode.window.showErrorMessage(`VibeLog Compounder aborted: ${err.message}`);
+    }
+  }
+
+  async function runConfigureMcp() {
+    if (!vscode.workspace.isTrusted) {
+      vscode.window.showWarningMessage(
+        'VibeLog cannot configure local MCP integration in an untrusted workspace.'
+      );
+      return;
+    }
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    if (!workspaceRoot) {
+      vscode.window.showWarningMessage('VibeLog: Open a folder workspace first.');
+      return;
+    }
+    const resolved = refreshConfig(false);
+    if (!resolved.capabilities.canRunMcpHooks) {
+      vscode.window.showWarningMessage(
+        'Enable "vibelog.capture.mcpEnabled": true in your VS Code User Settings before configuring MCP.'
+      );
+      return;
+    }
+    const targetConfigPath = path.join(workspaceRoot, '.vscode', 'mcp.json');
+    try {
+      const preview = await previewMcpConfigEdit({
+        targetConfigPath,
+        workspaceRoot,
+      });
+      outputChannel.appendLine(`[mcp-config] Proposed edit for ${targetConfigPath}:`);
+      outputChannel.appendLine(preview.nextText);
+      outputChannel.show(true);
+
+      const choice = await vscode.window.showInformationMessage(
+        `Write VibeLog MCP server entry into ${targetConfigPath}? Preview shown in VibeLog output.`,
+        { modal: true },
+        'Approve MCP Config Write'
+      );
+      if (choice !== 'Approve MCP Config Write') {
+        return;
+      }
+      await applyMcpConfigEdit(preview, {
+        approved: true,
+        isTrusted: vscode.workspace.isTrusted,
+      });
+      vscode.window.showInformationMessage(`VibeLog updated ${targetConfigPath}.`);
+    } catch (err) {
+      outputChannel.appendLine(`[mcp-config-error] ${err.message}`);
+      vscode.window.showErrorMessage(`VibeLog MCP configuration failed: ${err.message}`);
+    }
+  }
+
   refreshConfig(true);
 
   context.subscriptions.push(
     outputChannel,
+    dashboardController,
     {
       dispose: () => {
         activeRedactors.delete(redactor);
@@ -422,15 +582,22 @@ function activate(context) {
     },
     vscode.workspace.onDidGrantWorkspaceTrust(() => {
       refreshConfig(true);
+      dashboardController.refreshIfOpen().catch(() => {});
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('vibelog')) {
         refreshConfig(true);
+        dashboardController.refreshIfOpen().catch(() => {});
       }
     }),
     vscode.commands.registerCommand('vibelog.startSession', runStartSession),
     vscode.commands.registerCommand('vibelog.endSession', runEndSession),
     vscode.commands.registerCommand('vibelog.analyzeWorkspace', runAnalyzeWorkspace),
+    vscode.commands.registerCommand('vibelog.openDashboard', () => dashboardController.openDashboard()),
+    vscode.commands.registerCommand('vibelog.exportBundle', runExportBundle),
+    vscode.commands.registerCommand('vibelog.askCoach', runAskCoach),
+    vscode.commands.registerCommand('vibelog.compoundLessons', runCompoundLessons),
+    vscode.commands.registerCommand('vibelog.configureMcp', runConfigureMcp),
     vscode.commands.registerCommand('vibelog.migrateLegacy', runMigrateLegacy),
     vscode.commands.registerCommand('vibelog.scanLegacySecrets', runScanLegacySecrets),
     vscode.commands.registerCommand('vibelog.validateConfig', runValidateConfig),

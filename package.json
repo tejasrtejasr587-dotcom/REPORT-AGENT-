@@ -39,6 +39,26 @@
         "title": "VibeLog: Analyze Telemetry"
       },
       {
+        "command": "vibelog.openDashboard",
+        "title": "VibeLog: Open Analytics Dashboard"
+      },
+      {
+        "command": "vibelog.exportBundle",
+        "title": "VibeLog: Export Report Bundle"
+      },
+      {
+        "command": "vibelog.askCoach",
+        "title": "VibeLog: Ask Your Logs (Deterministic Coach)"
+      },
+      {
+        "command": "vibelog.compoundLessons",
+        "title": "VibeLog: Compound Lessons (LESSONS.md & AGENTS.md)"
+      },
+      {
+        "command": "vibelog.configureMcp",
+        "title": "VibeLog: Configure Local MCP Server"
+      },
+      {
         "command": "vibelog.migrateLegacy",
         "title": "VibeLog: Migrate Legacy Log"
       },
@@ -230,5 +250,9 @@
     }
   },
   "dependencies": {},
-  "devDependencies": {}
+  "devDependencies": {},
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tejasrtejasr587-dotcom/REPORT-AGENT-.git"
+  }
 }

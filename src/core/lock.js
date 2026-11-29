@@ -5,9 +5,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 const DEFAULT_STALE_MS = 10_000;
-const DEFAULT_MAX_WAIT_MS = 5_000;
-const DEFAULT_BASE_DELAY_MS = 25;
-const DEFAULT_MAX_DELAY_MS = 250;
+const DEFAULT_MAX_WAIT_MS = 10_000;
+const DEFAULT_BASE_DELAY_MS = 20;
+const DEFAULT_MAX_DELAY_MS = 120;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

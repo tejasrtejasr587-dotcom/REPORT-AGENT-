@@ -1,0 +1,6 @@
+.git/**
+.gitignore
+.vibelog/**
+test/**
+docs/**
+*.vsix
