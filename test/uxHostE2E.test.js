@@ -605,6 +605,7 @@ test('v0.5.0 Host E2E: VibeLog: Start permission gating, 0-session X-Ray + Graph
   const mockVscode = {
     ...baseMock,
     ConfigurationTarget: { Global: 1, Workspace: 2 },
+    ViewColumn: { One: 1 },
     Uri: { file: (fsPath) => ({ fsPath, toString: () => `file://${fsPath}` }) },
     extensions: { all: [] },
     workspace: {

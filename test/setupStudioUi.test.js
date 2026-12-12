@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const vm = require('node:vm');
 const { analyzeEntries } = require('../src/core/analyzer');
 const { renderAllCharts } = require('../src/core/charts');
 const { DEFAULT_CONFIG } = require('../src/core/config');
@@ -212,7 +213,15 @@ test('v0.5.0 unified UI renders Completed-Project X-Ray, Knowledge Graph, Offlin
   assert.ok(html.includes('id="studio-rule-autorate"'));
   assert.ok(html.includes('Live Autopilot Active'));
   assert.ok(html.includes('#FAF6F0'));
-  assert.equal(/\son[a-z]+\s*=/i.test(html), false);
-  const withoutSvg = html.replace(/<svg\b[^>]*>/gi, '');
+  const htmlOnly = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  assert.equal(/\son[a-z]+\s*=/i.test(htmlOnly), false);
+  const withoutSvg = html
+    .replace(/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '')
+    .replace(/xmlns=\\"http:\/\/www\.w3\.org\/2000\/svg\\"/g, '');
   assert.equal(/https?:\/\//i.test(withoutSvg), false);
+  const execScript = Array.from(html.matchAll(/<script(?:[^>]*)>([\s\S]*?)<\/script>/gi)).find(
+    (m) => !/type=["']application\/json["']/i.test(m[0])
+  );
+  assert.ok(execScript);
+  new vm.Script(execScript[1]);
 });

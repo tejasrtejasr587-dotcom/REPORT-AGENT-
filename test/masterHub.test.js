@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const { computeSha256CspSource } = require('../src/core/dashboardHtml');
 const { buildKnowledgeGraph } = require('../src/core/graphBuilder');
 const { syncMasterHub } = require('../src/core/masterHub');
@@ -127,9 +128,13 @@ test('syncMasterHub writes VIBELOG.html with exact SHA-256 CSP, scrubs secrets f
     // Verify exact SHA-256 CSP match and obsidian-teal palette tokens
     assert.ok(html.includes('#0B1220'));
     assert.ok(html.includes('#14F1D9'));
-    assert.ok(html.includes("default-src 'none'"));
-    assert.ok(html.includes("connect-src 'none'"));
-    assert.equal(/\son[a-z]+\s*=/i.test(html), false);
+    const cspMetaMatch = /<meta http-equiv="Content-Security-Policy" content="([^"]+)"/i.exec(html);
+    assert.ok(cspMetaMatch);
+    const decodedCsp = cspMetaMatch[1].replace(/&#39;/g, "'");
+    assert.ok(decodedCsp.includes("default-src 'none'"));
+    assert.ok(decodedCsp.includes("connect-src 'none'"));
+    const htmlOnly = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+    assert.equal(/\son[a-z]+\s*=/i.test(htmlOnly), false);
 
     const styleMatch = /<style>([\s\S]*?)<\/style>/i.exec(html);
     const scriptMatches = Array.from(html.matchAll(/<script(?:[^>]*)>([\s\S]*?)<\/script>/gi));
@@ -138,11 +143,14 @@ test('syncMasterHub writes VIBELOG.html with exact SHA-256 CSP, scrubs secrets f
 
     const expectedStyleHash = computeSha256CspSource(styleMatch[1]);
     const expectedScriptHash = computeSha256CspSource(execScript[1]);
-    assert.ok(html.includes(expectedStyleHash));
-    assert.ok(html.includes(expectedScriptHash));
+    assert.ok(decodedCsp.includes(expectedStyleHash));
+    assert.ok(decodedCsp.includes(expectedScriptHash));
+    new vm.Script(execScript[1]);
 
-    const withoutSvgXmlns = html.replace(/<svg\b[^>]*>/gi, '');
-    assert.equal(/https?:\/\//i.test(withoutSvgXmlns), false);
+    const withoutSvg = html
+      .replace(/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '')
+      .replace(/xmlns=\\"http:\/\/www\.w3\.org\/2000\/svg\\"/g, '');
+    assert.equal(/https?:\/\//i.test(withoutSvg), false);
   } finally {
     await fs.rm(ws, { recursive: true, force: true });
   }

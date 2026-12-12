@@ -78,10 +78,13 @@ function createAutopilotRunner({
 
   async function refreshProfile() {
     try {
+      const prevConfigured = Boolean(profile.configured);
       const loaded = await loadAutopilotProfile({ profilePath: resolveProfileTargetPath() });
       profile = loaded.profile;
       syncWatchers();
-      notifyStatus();
+      if (loaded.exists || profile.configured !== prevConfigured) {
+        notifyStatus();
+      }
       return profile;
     } catch (err) {
       outputChannel?.appendLine?.(`[autopilot] Could not load profile: ${err.message}`);

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { analyzeEntries } = require('../src/core/analyzer');
+const { DEFAULT_CONFIG } = require('../src/core/config');
 const { buildKnowledgeGraph } = require('../src/core/graphBuilder');
 const { answerOfflineChat } = require('../src/core/offlineChat');
 const { buildPluginIntelligenceReport } = require('../src/core/pluginAnalyzer');
@@ -57,7 +58,7 @@ function createFixture({ withEntries = true } = {}) {
     ? [
         {
           entry_id: 'e-1',
-          timestamp: '2026-12-01T10:00:00+05:30',
+          timestamp: '2026-11-20T10:00:00+05:30',
           ide: 'vscode',
           rating: 'worked',
           score: 85,
@@ -159,7 +160,11 @@ test('answerOfflineChat answers completed-project overview, paths, blast radius,
   assert.equal(pluginRes.intent, 'plugins');
   assert.ok(pluginRes.replyMarkdown.includes('ESLint'));
 
-  const coachRes = answerOfflineChat({ question: 'Why did my score drop?', ...full });
+  const coachConfig = {
+    ...DEFAULT_CONFIG,
+    analytics: { ...DEFAULT_CONFIG.analytics, minWindowEntries: 1 },
+  };
+  const coachRes = answerOfflineChat({ question: 'Why did my score drop?', config: coachConfig, ...full });
   assert.ok(coachRes.intent.startsWith('coach:'));
   assert.ok(coachRes.citations.includes('e-2'));
 });

@@ -125,6 +125,7 @@ function createDashboardController({
     }
 
     const { config, capabilities } = getResolvedConfig();
+    const liveTrusted = Boolean(vscode.workspace?.isTrusted === true && capabilities.trusted);
     const {
       effectiveGlobalDir,
       projectEntries,
@@ -144,12 +145,12 @@ function createDashboardController({
         ? `No sessions logged in this folder yet — showing All Projects (${globalEntries.length} entries)`
         : null;
 
-    if (!capabilities.trusted) {
+    if (!liveTrusted) {
       cachedHubContext = null;
     }
 
     if (
-      capabilities.trusted &&
+      liveTrusted &&
       activeWorkspaceRoot &&
       typeof collectHubContextFn === 'function' &&
       (cachedHubContext === null || cachedHubRoot !== activeWorkspaceRoot)
@@ -175,11 +176,11 @@ function createDashboardController({
     const cachePath = resolvePluginCachePath(effectiveGlobalDir);
     const cache = cachePath ? await loadPluginCache(cachePath) : { plugins: {} };
     const installedPlugins =
-      capabilities.trusted && typeof inspectPluginsFn === 'function'
+      liveTrusted && typeof inspectPluginsFn === 'function'
         ? await Promise.resolve(inspectPluginsFn())
         : [];
     const pluginReport =
-      capabilities.trusted && cachedHubContext?.pluginReport && effectiveScope === 'project'
+      liveTrusted && cachedHubContext?.pluginReport && effectiveScope === 'project'
         ? cachedHubContext.pluginReport
         : buildPluginIntelligenceReport({
             installedPlugins,
@@ -230,7 +231,7 @@ function createDashboardController({
       themeName,
       customAccentHex,
       density,
-      isTrusted: capabilities.trusted,
+      isTrusted: liveTrusted,
       mediaUriMap,
       summaryText,
       pluginReport,
@@ -242,9 +243,9 @@ function createDashboardController({
       },
       config,
       initialTab: requestedTab,
-      projectXray: capabilities.trusted ? cachedHubContext?.projectXray || null : null,
-      graph: capabilities.trusted ? cachedHubContext?.graph || null : null,
-      searchIndex: capabilities.trusted ? cachedHubContext?.searchIndex || null : null,
+      projectXray: liveTrusted ? cachedHubContext?.projectXray || null : null,
+      graph: liveTrusted ? cachedHubContext?.graph || null : null,
+      searchIndex: liveTrusted ? cachedHubContext?.searchIndex || null : null,
       autopilotProfile: autopilotState?.profile || null,
       autopilotStatus: autopilotState?.status || null,
       scopeState: {
@@ -396,16 +397,17 @@ function createDashboardController({
 
     if (msg.type === 'searchQuery') {
       const { config, capabilities } = getResolvedConfig();
-      if (!capabilities.trusted && activeWorkspaceRoot) {
+      const liveTrusted = Boolean(vscode.workspace?.isTrusted === true && capabilities.trusted);
+      if (!liveTrusted && activeWorkspaceRoot) {
         await postToWebview({ type: 'searchResult', query: '', totalMatches: 0, results: [] });
         return;
       }
       const { entries } = await resolveEntriesAndStore(config);
-      if (!cachedHubContext && activeWorkspaceRoot && typeof collectHubContextFn === 'function') {
+      if (liveTrusted && !cachedHubContext && activeWorkspaceRoot && typeof collectHubContextFn === 'function') {
         cachedHubContext = await collectHubContextFn({ workspaceRoot: activeWorkspaceRoot, entries });
         cachedHubRoot = activeWorkspaceRoot;
       }
-      const res = searchAll(cachedHubContext?.searchIndex || null, msg.query || '', {
+      const res = searchAll(liveTrusted ? cachedHubContext?.searchIndex || null : null, msg.query || '', {
         types: Array.isArray(msg.types) ? msg.types : [],
         limit: 20,
       });
@@ -415,10 +417,11 @@ function createDashboardController({
 
     if (msg.type === 'offlineChatQuery') {
       const { config, capabilities } = getResolvedConfig();
+      const liveTrusted = Boolean(vscode.workspace?.isTrusted === true && capabilities.trusted);
       const { entries } = await resolveEntriesAndStore(config);
       const analysis = analyzeEntries(entries, config);
       if (
-        capabilities.trusted &&
+        liveTrusted &&
         activeWorkspaceRoot &&
         !cachedHubContext &&
         typeof collectHubContextFn === 'function'
@@ -431,10 +434,10 @@ function createDashboardController({
         analysis,
         coachHistory: cachedHubContext?.coachHistory || null,
         config,
-        projectXray: capabilities.trusted ? cachedHubContext?.projectXray || null : null,
-        graph: capabilities.trusted ? cachedHubContext?.graph || null : null,
-        searchIndex: capabilities.trusted ? cachedHubContext?.searchIndex || null : null,
-        pluginReport: cachedHubContext?.pluginReport || null,
+        projectXray: liveTrusted ? cachedHubContext?.projectXray || null : null,
+        graph: liveTrusted ? cachedHubContext?.graph || null : null,
+        searchIndex: liveTrusted ? cachedHubContext?.searchIndex || null : null,
+        pluginReport: liveTrusted ? cachedHubContext?.pluginReport || null : null,
       });
       await postToWebview({ type: 'offlineChatResult', ...res });
       return;
@@ -442,7 +445,8 @@ function createDashboardController({
 
     if (msg.type === 'enhanceChatOnline') {
       const { config, capabilities } = getResolvedConfig();
-      if (!capabilities.trusted || !config.online?.enabled || !config.online?.allowAiCoach) {
+      const liveTrusted = Boolean(vscode.workspace?.isTrusted === true && capabilities.trusted);
+      if (!liveTrusted || !config.online?.enabled || !config.online?.allowAiCoach) {
         await postToWebview({
           type: 'offlineChatResult',
           mode: 'offline',
@@ -693,12 +697,13 @@ function createDashboardController({
     const primaryStoreRoot = workspaceRoot || globalStoreDir;
     const { mediaDir } = getTelemetryPaths(primaryStoreRoot);
 
+    const viewColumnOne = vscode.ViewColumn?.One ?? 1;
     if (
       activePanel &&
       activeWorkspaceRoot === (workspaceRoot || null) &&
       activeGlobalStoreDir === (globalStoreDir || null)
     ) {
-      activePanel.reveal(vscode.ViewColumn.One);
+      activePanel.reveal(viewColumnOne);
       await renderPanel();
       return;
     }
@@ -713,7 +718,7 @@ function createDashboardController({
     activePanel = vscode.window.createWebviewPanel(
       'vibelog.dashboard',
       'VibeLog Analytics',
-      vscode.ViewColumn.One,
+      viewColumnOne,
       {
         enableScripts: true,
         retainContextWhenHidden: true,

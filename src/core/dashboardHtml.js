@@ -1638,7 +1638,7 @@ function buildClientScriptBody() {
           };
 
           const rawGlobs = document.getElementById('studio-rule-ignore-globs')?.value || '';
-          const ignoreGlobs = rawGlobs.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+          const ignoreGlobs = rawGlobs.split(/[,\\n]/).map((s) => s.trim()).filter(Boolean);
           const autopilotProfile = {
             configured: true,
             order: stages,

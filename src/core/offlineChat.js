@@ -179,20 +179,28 @@ function answerOfflineChat({
   // 3. Coach deterministic questions (from coach.js)
   const coachKind = classifyQuestion(q);
   if (coachKind && analysis && entryCount > 0) {
-    const coachRes = askCoach(q, analysis, coachHistory, config || undefined);
-    if (coachRes.supported) {
-      const citations = (coachRes.evidence || []).map((ev) => ev.entry_id).filter(Boolean);
-      const relatedNodes = (coachRes.evidence || [])
-        .map((ev) => (ev.file ? `file:${ev.file}` : ev.entry_id ? `session:${ev.entry_id}` : null))
-        .filter(Boolean);
+    const coachRes = askCoach(q, analysis.entries || [], config || undefined);
+    if (coachRes && coachRes.status === 'answered') {
+      const claims = Array.isArray(coachRes.claims) ? coachRes.claims : [];
+      const citations = claims.flatMap((c) => c.cited_entry_ids || []);
+      const relatedNodes = citations.map((id) => `session:${id}`);
+      const claimLines = claims
+        .slice(0, 5)
+        .map(
+          (c) =>
+            `- ${c.summary || c.text || ''} (${(c.cited_entry_ids || []).slice(0, 4).join(', ') || 'evidence'})`
+        );
       return finalizeReply({
         intent: `coach:${coachKind}`,
-        replyMarkdown: `${coachRes.answer}\n\n${(coachRes.evidence || [])
-          .slice(0, 5)
-          .map((ev) => `- \`${ev.entry_id || 'session'}\` (${ev.timestamp || 'n/a'}): ${ev.detail || ''}`)
-          .join('\n')}`,
+        replyMarkdown: [coachRes.answer || '', '', ...claimLines].filter(Boolean).join('\n'),
         citations,
         relatedNodeIds: relatedNodes,
+      });
+    }
+    if (coachRes && coachRes.status === 'insufficient_data') {
+      return finalizeReply({
+        intent: `coach:${coachKind}`,
+        replyMarkdown: coachRes.answer || 'Insufficient logged session data for this coach question.',
       });
     }
   } else if (coachKind && entryCount === 0 && projectXray) {
