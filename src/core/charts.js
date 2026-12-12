@@ -1,58 +1,13 @@
 'use strict';
 
-const THEMES = {
-  'light-editorial': {
-    bg: '#FAF8F5',
-    card: '#FFFFFF',
-    border: '#E4DFD5',
-    text: '#1F2421',
-    muted: '#666A65',
-    grid: '#ECE7DD',
-    primary: '#2D6A4F',
-    secondary: '#3B5B8C',
-    positive: '#2D6A4F',
-    negative: '#C44536',
-    neutral: '#8C918A',
-    warning: '#C97A16',
-    fontSans: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
-    fontSerif: 'Georgia, "Times New Roman", serif',
-  },
-  'ide-sync': {
-    bg: '#1E1E1E',
-    card: '#252526',
-    border: '#3C3C3C',
-    text: '#E6E6E6',
-    muted: '#A0A0A0',
-    grid: '#333333',
-    primary: '#4EC9B0',
-    secondary: '#569CD6',
-    positive: '#6A9955',
-    negative: '#F48771',
-    neutral: '#858585',
-    warning: '#CCA700',
-    fontSans: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
-    fontSerif: 'Georgia, "Times New Roman", serif',
-  },
-  'print-ready': {
-    bg: '#FFFFFF',
-    card: '#FFFFFF',
-    border: '#222222',
-    text: '#000000',
-    muted: '#4A4A4A',
-    grid: '#DCDCDC',
-    primary: '#111111',
-    secondary: '#555555',
-    positive: '#222222',
-    negative: '#777777',
-    neutral: '#AAAAAA',
-    warning: '#444444',
-    fontSans: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
-    fontSerif: 'Georgia, "Times New Roman", serif',
-  },
-};
+const {
+  THEMES,
+  getTheme: resolveThemeTokens,
+  pickAccessibleInk,
+} = require('./themes');
 
-function getTheme(themeName) {
-  return THEMES[themeName] || THEMES['light-editorial'];
+function getTheme(themeName, options = {}) {
+  return resolveThemeTokens(themeName, options);
 }
 
 function escapeXml(value) {
@@ -117,7 +72,7 @@ function buildSegmentedPath(points) {
  * - Renders vertical markers for LESSONS.md version changes
  */
 function renderDailyScoreChart(analysis, options = {}) {
-  const theme = getTheme(options.theme);
+  const theme = getTheme(options.theme, options);
   const width = 800;
   const height = 360;
   const title = 'Daily Score & 7-Day Moving Average';
@@ -235,7 +190,7 @@ function renderDailyScoreChart(analysis, options = {}) {
  * Chart 2: Before vs. After Delta Bars (Correlational, gated at >= 5 entries/side)
  */
 function renderBeforeAfterChart(analysis, options = {}) {
-  const theme = getTheme(options.theme);
+  const theme = getTheme(options.theme, options);
   const width = 560;
   const height = 320;
   const title = 'Before vs. After LESSONS.md';
@@ -317,7 +272,7 @@ function renderBeforeAfterChart(analysis, options = {}) {
  * Chart 3: Score Driver Waterfall (Base, Retries, Errors Fixed, Errors Added, Clamp)
  */
 function renderWaterfallChart(analysis, options = {}) {
-  const theme = getTheme(options.theme);
+  const theme = getTheme(options.theme, options);
   const width = 760;
   const height = 340;
   const title = 'Score Driver Waterfall';
@@ -412,7 +367,7 @@ function renderWaterfallChart(analysis, options = {}) {
  * Chart 4: Problem Impact Pareto (points lost vs cumulative %)
  */
 function renderParetoChart(analysis, options = {}) {
-  const theme = getTheme(options.theme);
+  const theme = getTheme(options.theme, options);
   const width = 760;
   const height = 340;
   const title = 'Problem Impact Pareto';
@@ -483,7 +438,7 @@ function renderParetoChart(analysis, options = {}) {
  * Chart 5: Error Delta Histogram (errors_added - errors_fixed centered at 0)
  */
 function renderErrorDeltaHistogramChart(analysis, options = {}) {
-  const theme = getTheme(options.theme);
+  const theme = getTheme(options.theme, options);
   const width = 760;
   const height = 320;
   const title = 'Error Delta Histogram';
@@ -548,7 +503,7 @@ function renderErrorDeltaHistogramChart(analysis, options = {}) {
  * Chart 6: Hour-of-Day x IDE Heatmap (using recorded ISO local offset)
  */
 function renderHourIdeHeatmapChart(analysis, options = {}) {
-  const theme = getTheme(options.theme);
+  const theme = getTheme(options.theme, options);
   const width = 820;
   const height = 250;
   const title = 'Hour-of-Day x IDE Heatmap';
@@ -614,8 +569,10 @@ function renderHourIdeHeatmapChart(analysis, options = {}) {
       );
 
       if (cell.count > 0) {
+        const countFill =
+          theme.isLegacyDefault === false ? pickAccessibleInk(fill) : '#FFFFFF';
         parts.push(
-          `<text x="${fmt(x + w / 2)}" y="${fmt(y + ch / 2 + 4)}" text-anchor="middle" font-family="${escapeXml(theme.fontSans)}" font-size="10" font-weight="700" fill="#FFFFFF">${cell.count}</text>`
+          `<text x="${fmt(x + w / 2)}" y="${fmt(y + ch / 2 + 4)}" text-anchor="middle" font-family="${escapeXml(theme.fontSans)}" font-size="10" font-weight="700" fill="${countFill}">${cell.count}</text>`
         );
       }
     }

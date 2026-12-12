@@ -1,14 +1,59 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { validateNotepadPath } = require('./notepadMirror');
+const { isValidHttpsEndpoint } = require('./onlineService');
+const {
+  ALLOWED_DENSITIES,
+  ALLOWED_THEMES,
+  isValidHexColor,
+  normalizeCustomAccentHex,
+} = require('./themes');
 
-const ALLOWED_THEMES = new Set(['light-editorial', 'ide-sync', 'print-ready']);
+const ALLOWED_AUTOPILOT_STAGES = new Set([
+  'capture',
+  'redact',
+  'analyze',
+  'coach',
+  'compound',
+  'export',
+]);
+const ALLOWED_STYLE_TONES = new Set(['concise', 'detailed', 'coaching']);
+const ALLOWED_STYLE_DETAILS = new Set(['compact', 'standard', 'comprehensive']);
+const ALLOWED_STYLE_FOCUSES = new Set(['balanced', 'errors', 'velocity', 'learning']);
+
+const PROJECT_FOLDER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const RESERVED_FOLDER_NAMES = new Set(['.', '..', '.git', '.vibelog', 'node_modules']);
+
+/**
+ * Resolves the user's personal global VibeLog store directory (`~/.vibelog`).
+ *
+ * @param {string} [homeDir]
+ * @returns {string}
+ */
+function getGlobalStoreDir(homeDir = os.homedir()) {
+  const base = typeof homeDir === 'string' && homeDir.trim() ? homeDir.trim() : os.homedir();
+  return path.join(path.resolve(base), '.vibelog');
+}
 
 const DEFAULT_CONFIG = Object.freeze({
   capture: Object.freeze({
     mcpEnabled: false,
     autoCaptureEnabled: false,
+  }),
+  notepad: Object.freeze({
+    filePath: '',
+  }),
+  storage: Object.freeze({
+    globalStoreEnabled: true,
+  }),
+  online: Object.freeze({
+    enabled: false,
+    allowPluginLookup: false,
+    allowAiCoach: false,
+    aiEndpoint: '',
   }),
   scoring: Object.freeze({
     worked: 80,
@@ -38,6 +83,31 @@ const DEFAULT_CONFIG = Object.freeze({
   }),
   ui: Object.freeze({
     theme: 'light-editorial',
+    customAccentHex: '',
+    density: 'comfortable',
+  }),
+  autopilot: Object.freeze({
+    enabled: false,
+    stages: Object.freeze(['capture', 'redact', 'analyze', 'coach', 'compound']),
+  }),
+  style: Object.freeze({
+    tone: 'concise',
+    detail: 'standard',
+    focus: 'balanced',
+  }),
+  rules: Object.freeze({
+    autoStartOnEdit: false,
+    autoCompoundPrompt: true,
+  }),
+  ux: Object.freeze({
+    autoDetectCommit: false,
+    idlePromptMinutes: 20,
+    hudEnabled: true,
+  }),
+  projectFolder: Object.freeze({
+    enabled: true,
+    folderName: 'vibelog-data',
+    generateHtmlDashboard: true,
   }),
 });
 
@@ -70,6 +140,30 @@ const SECTION_SCHEMAS = {
   },
   ui: {
     theme: { type: 'enum', values: ALLOWED_THEMES },
+    customAccentHex: { type: 'hexColorOrEmpty' },
+    density: { type: 'enum', values: ALLOWED_DENSITIES },
+  },
+  autopilot: {
+    stages: { type: 'autopilotStages' },
+  },
+  style: {
+    tone: { type: 'enum', values: ALLOWED_STYLE_TONES },
+    detail: { type: 'enum', values: ALLOWED_STYLE_DETAILS },
+    focus: { type: 'enum', values: ALLOWED_STYLE_FOCUSES },
+  },
+  rules: {
+    autoStartOnEdit: { type: 'boolean' },
+    autoCompoundPrompt: { type: 'boolean' },
+  },
+  ux: {
+    autoDetectCommit: { type: 'boolean' },
+    idlePromptMinutes: { type: 'number', min: 5, max: 120 },
+    hudEnabled: { type: 'boolean' },
+  },
+  projectFolder: {
+    enabled: { type: 'boolean' },
+    folderName: { type: 'projectFolderName' },
+    generateHtmlDashboard: { type: 'boolean' },
   },
 };
 
@@ -78,9 +172,31 @@ const CAPTURE_SCHEMA = {
   autoCaptureEnabled: { type: 'boolean' },
 };
 
+const NOTEPAD_SCHEMA = {
+  filePath: { type: 'notepadTxtPath' },
+};
+
+const STORAGE_SCHEMA = {
+  globalStoreEnabled: { type: 'boolean' },
+};
+
+const ONLINE_SCHEMA = {
+  enabled: { type: 'boolean' },
+  allowPluginLookup: { type: 'boolean' },
+  allowAiCoach: { type: 'boolean' },
+  aiEndpoint: { type: 'httpsUrlOrEmpty' },
+};
+
+const AUTOPILOT_APP_SCHEMA = {
+  enabled: { type: 'boolean' },
+};
+
 function cloneDefaults() {
   return {
     capture: { ...DEFAULT_CONFIG.capture },
+    notepad: { ...DEFAULT_CONFIG.notepad },
+    storage: { ...DEFAULT_CONFIG.storage },
+    online: { ...DEFAULT_CONFIG.online },
     scoring: { ...DEFAULT_CONFIG.scoring },
     detectors: { ...DEFAULT_CONFIG.detectors },
     analytics: { ...DEFAULT_CONFIG.analytics },
@@ -89,6 +205,18 @@ function cloneDefaults() {
       workerTimeoutMs: DEFAULT_CONFIG.redaction.workerTimeoutMs,
     },
     ui: { ...DEFAULT_CONFIG.ui },
+    autopilot: {
+      enabled: DEFAULT_CONFIG.autopilot.enabled,
+      stages: [...DEFAULT_CONFIG.autopilot.stages],
+    },
+    style: { ...DEFAULT_CONFIG.style },
+    rules: { ...DEFAULT_CONFIG.rules },
+    ux: { ...DEFAULT_CONFIG.ux },
+    projectFolder: {
+      enabled: DEFAULT_CONFIG.projectFolder.enabled,
+      folderName: DEFAULT_CONFIG.projectFolder.folderName,
+      generateHtmlDashboard: DEFAULT_CONFIG.projectFolder.generateHtmlDashboard,
+    },
   };
 }
 
@@ -167,6 +295,88 @@ function validateValue(keyPath, value, rule) {
     return { valid: true, value: validated };
   }
 
+  if (rule.type === 'notepadTxtPath') {
+    const check = validateNotepadPath(value);
+    if (!check.valid) {
+      return {
+        valid: false,
+        reason: check.reason || `${keyPath} must be an absolute .txt file path`,
+      };
+    }
+    return { valid: true, value: check.value };
+  }
+
+  if (rule.type === 'hexColorOrEmpty') {
+    if (value === null || value === undefined || value === '') {
+      return { valid: true, value: '' };
+    }
+    const normalized = normalizeCustomAccentHex(value);
+    if (normalized === null || (normalized !== '' && !isValidHexColor(normalized))) {
+      return {
+        valid: false,
+        reason: `${keyPath} must be empty or a valid 6-digit hex color (#RRGGBB)`,
+      };
+    }
+    return { valid: true, value: normalized };
+  }
+
+  if (rule.type === 'httpsUrlOrEmpty') {
+    if (value === null || value === undefined || value === '') {
+      return { valid: true, value: '' };
+    }
+    if (typeof value !== 'string') {
+      return { valid: false, reason: `${keyPath} must be an HTTPS URL string` };
+    }
+    const trimmed = value.trim();
+    if (trimmed === '') {
+      return { valid: true, value: '' };
+    }
+    if (!isValidHttpsEndpoint(trimmed)) {
+      return { valid: false, reason: `${keyPath} must be a valid https:// URL` };
+    }
+    return { valid: true, value: trimmed };
+  }
+
+  if (rule.type === 'autopilotStages') {
+    if (!Array.isArray(value) || value.length === 0) {
+      return { valid: false, reason: `${keyPath} must be a non-empty array of stage names` };
+    }
+    const seen = new Set();
+    const out = [];
+    for (const item of value) {
+      if (typeof item !== 'string' || !ALLOWED_AUTOPILOT_STAGES.has(item)) {
+        return {
+          valid: false,
+          reason: `${keyPath} contains invalid stage '${String(item)}'`,
+        };
+      }
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+    return { valid: true, value: out };
+  }
+
+  if (rule.type === 'projectFolderName') {
+    if (typeof value !== 'string') {
+      return { valid: false, reason: `${keyPath} must be a string` };
+    }
+    if (!PROJECT_FOLDER_NAME_RE.test(value)) {
+      return {
+        valid: false,
+        reason: `${keyPath} must match ^[A-Za-z0-9._-]{1,64}$ and contain no / or \\`,
+      };
+    }
+    if (RESERVED_FOLDER_NAMES.has(value)) {
+      return {
+        valid: false,
+        reason: `${keyPath} '${value}' is a reserved name and cannot be used`,
+      };
+    }
+    return { valid: true, value };
+  }
+
   return { valid: false, reason: `Unknown schema rule for ${keyPath}` };
 }
 
@@ -201,6 +411,139 @@ function applyLayer(target, rawLayer, sourceName, options, warnings) {
           warnings.push(`[${sourceName}] Invalid ${res.reason}; keeping fallback value.`);
         } else {
           target.capture[k] = res.value;
+        }
+      }
+      continue;
+    }
+
+    if (sectionKey === 'notepad') {
+      if (!options.allowCaptureOptIn) {
+        warnings.push(
+          `[${sourceName}] Security policy: notepad filePath cannot be set in ${sourceName}; ignoring 'notepad'.`
+        );
+        continue;
+      }
+      if (!isPlainObject(sectionValue)) {
+        warnings.push(`[${sourceName}] notepad must be an object; falling back to defaults.`);
+        continue;
+      }
+      for (const [k, v] of Object.entries(sectionValue)) {
+        if (!Object.prototype.hasOwnProperty.call(NOTEPAD_SCHEMA, k)) {
+          warnings.push(`[${sourceName}] Unknown key 'notepad.${k}' ignored.`);
+          continue;
+        }
+        const res = validateValue(`notepad.${k}`, v, NOTEPAD_SCHEMA[k]);
+        if (!res.valid) {
+          warnings.push(`[${sourceName}] Invalid ${res.reason}; keeping fallback value.`);
+        } else {
+          target.notepad[k] = res.value;
+        }
+      }
+      continue;
+    }
+
+    if (sectionKey === 'storage') {
+      if (!options.allowCaptureOptIn) {
+        warnings.push(
+          `[${sourceName}] Security policy: storage settings cannot be set in ${sourceName}; ignoring 'storage'.`
+        );
+        continue;
+      }
+      if (!isPlainObject(sectionValue)) {
+        warnings.push(`[${sourceName}] storage must be an object; falling back to defaults.`);
+        continue;
+      }
+      for (const [k, v] of Object.entries(sectionValue)) {
+        if (!Object.prototype.hasOwnProperty.call(STORAGE_SCHEMA, k)) {
+          warnings.push(`[${sourceName}] Unknown key 'storage.${k}' ignored.`);
+          continue;
+        }
+        const res = validateValue(`storage.${k}`, v, STORAGE_SCHEMA[k]);
+        if (!res.valid) {
+          warnings.push(`[${sourceName}] Invalid ${res.reason}; keeping fallback value.`);
+        } else {
+          target.storage[k] = res.value;
+        }
+      }
+      continue;
+    }
+
+    if (sectionKey === 'online') {
+      if (!options.allowCaptureOptIn) {
+        warnings.push(
+          `[${sourceName}] Security policy: online settings cannot be set in ${sourceName}; ignoring 'online'.`
+        );
+        continue;
+      }
+      if (!isPlainObject(sectionValue)) {
+        warnings.push(`[${sourceName}] online must be an object; falling back to defaults.`);
+        continue;
+      }
+      for (const [k, v] of Object.entries(sectionValue)) {
+        if (!Object.prototype.hasOwnProperty.call(ONLINE_SCHEMA, k)) {
+          warnings.push(`[${sourceName}] Unknown key 'online.${k}' ignored.`);
+          continue;
+        }
+        const res = validateValue(`online.${k}`, v, ONLINE_SCHEMA[k]);
+        if (!res.valid) {
+          warnings.push(`[${sourceName}] Invalid ${res.reason}; keeping fallback value.`);
+        } else {
+          target.online[k] = res.value;
+        }
+      }
+      continue;
+    }
+
+    if (sectionKey === 'autopilot') {
+      if (!isPlainObject(sectionValue)) {
+        warnings.push(`[${sourceName}] autopilot must be an object; falling back to defaults.`);
+        continue;
+      }
+      for (const [k, v] of Object.entries(sectionValue)) {
+        if (k === 'enabled') {
+          if (!options.allowCaptureOptIn) {
+            warnings.push(
+              `[${sourceName}] Security policy: autopilot.enabled cannot be set in ${sourceName}; ignoring 'autopilot.enabled'.`
+            );
+            continue;
+          }
+          const res = validateValue('autopilot.enabled', v, AUTOPILOT_APP_SCHEMA.enabled);
+          if (!res.valid) {
+            warnings.push(`[${sourceName}] Invalid ${res.reason}; keeping fallback value.`);
+          } else {
+            target.autopilot.enabled = res.value;
+          }
+          continue;
+        }
+        if (!Object.prototype.hasOwnProperty.call(SECTION_SCHEMAS.autopilot, k)) {
+          warnings.push(`[${sourceName}] Unknown key 'autopilot.${k}' ignored.`);
+          continue;
+        }
+        const res = validateValue(`autopilot.${k}`, v, SECTION_SCHEMAS.autopilot[k]);
+        if (!res.valid) {
+          warnings.push(`[${sourceName}] Invalid ${res.reason}; keeping fallback value.`);
+        } else {
+          target.autopilot[k] = res.value;
+        }
+      }
+      continue;
+    }
+
+    if (sectionKey === 'projectFolder') {
+      if (!isPlainObject(sectionValue)) {
+        warnings.push(`[${sourceName}] projectFolder must be an object; falling back to defaults.`);
+        continue;
+      }
+      for (const [k, v] of Object.entries(sectionValue)) {
+        if (!Object.prototype.hasOwnProperty.call(SECTION_SCHEMAS.projectFolder, k)) {
+          warnings.push(`[${sourceName}] Unknown key 'projectFolder.${k}' ignored.`);
+          continue;
+        }
+        const res = validateValue(`projectFolder.${k}`, v, SECTION_SCHEMAS.projectFolder[k]);
+        if (!res.valid) {
+          warnings.push(`[${sourceName}] Invalid ${res.reason}; keeping fallback value.`);
+        } else {
+          target.projectFolder[k] = res.value;
         }
       }
       continue;
@@ -296,6 +639,11 @@ function resolveConfig(options = {}) {
     canRunGit: isTrusted,
     canRunMcpHooks: isTrusted && config.capture.mcpEnabled === true,
     canAutoCapture: isTrusted && config.capture.autoCaptureEnabled === true,
+    canOnlineLookup: config.online.enabled === true && config.online.allowPluginLookup === true,
+    canOnlineAiCoach:
+      config.online.enabled === true &&
+      config.online.allowAiCoach === true &&
+      Boolean(config.online.aiEndpoint),
     loadedWorkspaceConfig,
   };
 
@@ -307,7 +655,13 @@ function resolveConfig(options = {}) {
 }
 
 module.exports = {
+  ALLOWED_AUTOPILOT_STAGES,
+  ALLOWED_DENSITIES,
   ALLOWED_THEMES,
   DEFAULT_CONFIG,
+  ONLINE_SCHEMA,
+  STORAGE_SCHEMA,
+  PROJECT_FOLDER_NAME_RE,
+  getGlobalStoreDir,
   resolveConfig,
 };

@@ -151,9 +151,44 @@ async function captureGitEnd(workspaceRoot, startSnapshot = null, options = {}) 
   };
 }
 
+/**
+ * Collects bounded git commit + numstat history safely (`git log -n 200 --numstat`).
+ * Returns `''` cleanly on non-git folders, untrusted workspaces, or timeouts.
+ */
+async function collectGitHistoryLog(workspaceRoot, options = {}) {
+  const gitBin = options.gitBin || 'git';
+  const maxCommits =
+    typeof options.maxCommits === 'number' && options.maxCommits > 0
+      ? Math.min(options.maxCommits, 200)
+      : 200;
+  if (!workspaceRoot || options.isTrusted === false) {
+    return '';
+  }
+
+  const repo = await detectBranchAndRepo(workspaceRoot, gitBin);
+  if (!repo.isRepo) {
+    return '';
+  }
+
+  const logRes = await runGit(
+    [
+      'log',
+      '-n',
+      String(maxCommits),
+      '--numstat',
+      '--date=iso-strict',
+      '--format=COMMIT%x09%H%x09%aI%x09%s',
+    ],
+    workspaceRoot,
+    gitBin
+  );
+  return logRes.ok ? logRes.stdout : '';
+}
+
 module.exports = {
   captureGitEnd,
   captureGitStart,
+  collectGitHistoryLog,
   detectBranchAndRepo,
   runGit,
 };

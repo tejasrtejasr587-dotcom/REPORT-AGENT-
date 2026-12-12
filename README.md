@@ -1,3 +1,4 @@
+
 # VibeLog
 
 Local-first AI coding telemetry, secret redaction, deterministic analytics, report export, and retrospective coaching extension for **VS Code** and **Antigravity IDE (Open VSX)** on Windows 11.

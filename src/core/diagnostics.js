@@ -80,6 +80,14 @@ function isErrorSeverity(severity) {
   return false;
 }
 
+function normalizeDiagnosticSource(source) {
+  if (typeof source !== 'string') {
+    return null;
+  }
+  const clean = source.trim().toLowerCase();
+  return clean.length > 0 ? clean : null;
+}
+
 /**
  * Filters and normalizes diagnostic items to strictly `error` severity.
  *
@@ -99,11 +107,13 @@ function normalizeErrorDiagnostics(items, workspaceRoot = null) {
       continue;
     }
     const rawPath = item.relativePath !== undefined ? item.relativePath : item.filePath || item.path;
+    const source = normalizeDiagnosticSource(item.source);
     out.push({
       relativePath: normalizeRelativePath(rawPath, workspaceRoot),
       code: normalizeDiagnosticCode(item.code),
       severity: 'error',
       message: typeof item.message === 'string' ? item.message.trim() : String(item.message ?? ''),
+      ...(source ? { source } : {}),
     });
   }
   return out;
@@ -143,20 +153,32 @@ function diffDiagnosticSnapshots(beforeRaw, afterRaw, workspaceRoot = null) {
   const afterMap = buildMultiset(after);
 
   let errors_fixed = 0;
+  const diagnostic_sources_fixed = {};
   for (const [key, beforeEntry] of beforeMap.entries()) {
     const afterCount = afterMap.has(key) ? afterMap.get(key).count : 0;
     if (beforeEntry.count > afterCount) {
-      errors_fixed += beforeEntry.count - afterCount;
+      const fixedDelta = beforeEntry.count - afterCount;
+      errors_fixed += fixedDelta;
+      if (beforeEntry.item.source) {
+        diagnostic_sources_fixed[beforeEntry.item.source] =
+          (diagnostic_sources_fixed[beforeEntry.item.source] || 0) + fixedDelta;
+      }
     }
   }
 
   let errors_added = 0;
   const addedCodesSet = new Set();
+  const diagnostic_sources_added = {};
   for (const [key, afterEntry] of afterMap.entries()) {
     const beforeCount = beforeMap.has(key) ? beforeMap.get(key).count : 0;
     if (afterEntry.count > beforeCount) {
-      errors_added += afterEntry.count - beforeCount;
+      const addedDelta = afterEntry.count - beforeCount;
+      errors_added += addedDelta;
       addedCodesSet.add(afterEntry.item.code);
+      if (afterEntry.item.source) {
+        diagnostic_sources_added[afterEntry.item.source] =
+          (diagnostic_sources_added[afterEntry.item.source] || 0) + addedDelta;
+      }
     }
   }
 
@@ -166,6 +188,8 @@ function diffDiagnosticSnapshots(beforeRaw, afterRaw, workspaceRoot = null) {
     errors_fixed,
     errors_added,
     error_codes_added: Array.from(addedCodesSet).sort(),
+    diagnostic_sources_fixed,
+    diagnostic_sources_added,
   };
 }
 
@@ -173,6 +197,7 @@ module.exports = {
   diffDiagnosticSnapshots,
   isErrorSeverity,
   normalizeDiagnosticCode,
+  normalizeDiagnosticSource,
   normalizeErrorDiagnostics,
   normalizeRelativePath,
 };

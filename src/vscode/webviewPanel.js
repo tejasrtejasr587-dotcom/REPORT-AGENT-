@@ -1,55 +1,221 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const fsPromises = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { analyzeEntries } = require('../core/analyzer');
 const { renderAllCharts } = require('../core/charts');
+const { ALLOWED_THEMES, resolveConfig } = require('../core/config');
 const { buildDashboardHtml } = require('../core/dashboardHtml');
-const { exportReportBundle, saveSingleChartAsset } = require('../core/export');
+const { exportReportBundle, generateSummaryText, saveSingleChartAsset } = require('../core/export');
 const { savePastedPngAttachment } = require('../core/media');
+const { answerOfflineChat } = require('../core/offlineChat');
+const {
+  fetchOpenVsxMetadata,
+  isValidHttpsEndpoint,
+  loadPluginCache,
+  requestAiDeepCoach,
+} = require('../core/onlineService');
+const { buildPluginIntelligenceReport } = require('../core/pluginAnalyzer');
+const { searchAll } = require('../core/searchEngine');
 const { getTelemetryPaths, readEntries } = require('../core/telemetry');
 const { createClock } = require('../core/time');
 
+const SECRET_ONLINE_API_KEY = 'vibelog.online.apiKey';
+
+function normalizeEndpointInput(raw) {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (/^http:\/\//i.test(trimmed)) {
+    return trimmed; // deliberately rejected by isValidHttpsEndpoint
+  }
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
 function createDashboardController({
   getWorkspaceRoot,
+  getGlobalStoreDir = null,
   getResolvedConfig,
   outputChannel,
   clock = createClock(),
+  onMirrorEvent = null,
+  inspectPluginsFn = null,
+  secretStorage = null,
+  updateUserSettingsFn = null,
+  onConfigUpdated = null,
+  onChooseNotepadFile = null,
+  onSetOnlineApiKey = null,
+  collectHubContextFn = null,
+  onSaveAutopilotProfile = null,
+  onToggleAutopilot = null,
+  onStartLiveAutopilot = null,
+  getAutopilotStateFn = null,
+  redactor = null,
+  fetchFn = null,
 }) {
   let activePanel = null;
   let activeWorkspaceRoot = null;
+  let activeGlobalStoreDir = null;
+  let requestedScope = null;
+  let requestedTab = 'overview';
+  let cachedHubContext = null;
+  let cachedHubRoot = null;
+
+  async function resolveEntriesAndStore(config) {
+    const effectiveGlobalDir =
+      config?.storage?.globalStoreEnabled !== false && typeof getGlobalStoreDir === 'function'
+        ? getGlobalStoreDir()
+        : activeGlobalStoreDir;
+
+    const projectResult = activeWorkspaceRoot
+      ? await readEntries(activeWorkspaceRoot, { includeWarnings: true })
+      : { entries: [], warnings: [] };
+    const globalResult = effectiveGlobalDir
+      ? await readEntries(effectiveGlobalDir, { includeWarnings: true })
+      : { entries: [], warnings: [] };
+
+    const projectEntries = projectResult.entries || [];
+    const globalEntries = globalResult.entries || [];
+
+    let effectiveScope = 'project';
+    if (!activeWorkspaceRoot) {
+      effectiveScope = 'global';
+    } else if (requestedScope === 'global') {
+      effectiveScope = 'global';
+    } else if (requestedScope === 'project') {
+      effectiveScope = 'project';
+    } else if (projectEntries.length === 0 && globalEntries.length > 0) {
+      effectiveScope = 'global';
+    }
+
+    const useGlobal = effectiveScope === 'global';
+    const entries = useGlobal ? globalEntries : projectEntries;
+    const warnings = useGlobal ? globalResult.warnings || [] : projectResult.warnings || [];
+    return {
+      effectiveGlobalDir,
+      projectEntries,
+      globalEntries,
+      effectiveScope,
+      useGlobal,
+      entries,
+      warnings,
+    };
+  }
+
+  function resolvePluginCachePath(effectiveGlobalDir) {
+    const cacheBase = activeWorkspaceRoot || effectiveGlobalDir;
+    if (!cacheBase) {
+      return null;
+    }
+    return path.join(getTelemetryPaths(cacheBase).vibelogDir, 'plugin-cache.json');
+  }
 
   async function renderPanel() {
-    if (!activePanel || !activeWorkspaceRoot) {
+    if (!activePanel || (!activeWorkspaceRoot && !activeGlobalStoreDir)) {
       return;
     }
 
     const { config, capabilities } = getResolvedConfig();
-    const { entries, warnings } = await readEntries(activeWorkspaceRoot, {
-      includeWarnings: true,
-    });
+    const {
+      effectiveGlobalDir,
+      projectEntries,
+      globalEntries,
+      effectiveScope,
+      useGlobal,
+      entries,
+      warnings,
+    } = await resolveEntriesAndStore(config);
+
     for (const w of warnings) {
       outputChannel.appendLine(`[telemetry] ${w}`);
     }
 
+    const fallbackBanner =
+      useGlobal && requestedScope === null && projectEntries.length === 0 && globalEntries.length > 0
+        ? `No sessions logged in this folder yet — showing All Projects (${globalEntries.length} entries)`
+        : null;
+
+    if (!capabilities.trusted) {
+      cachedHubContext = null;
+    }
+
+    if (
+      capabilities.trusted &&
+      activeWorkspaceRoot &&
+      typeof collectHubContextFn === 'function' &&
+      (cachedHubContext === null || cachedHubRoot !== activeWorkspaceRoot)
+    ) {
+      try {
+        cachedHubContext = await collectHubContextFn({
+          workspaceRoot: activeWorkspaceRoot,
+          entries: projectEntries,
+        });
+        cachedHubRoot = activeWorkspaceRoot;
+      } catch (err) {
+        outputChannel.appendLine(`[hub-context] ${err.message}`);
+      }
+    }
+
     const themeName = config.ui.theme;
+    const customAccentHex = config.ui.customAccentHex || '';
+    const density = config.ui.density || 'comfortable';
     const analysis = analyzeEntries(entries, config);
-    const charts = renderAllCharts(analysis, { theme: themeName });
+    const charts = renderAllCharts(analysis, { theme: themeName, customAccentHex });
+    const summaryText = generateSummaryText(entries, analysis);
+
+    const cachePath = resolvePluginCachePath(effectiveGlobalDir);
+    const cache = cachePath ? await loadPluginCache(cachePath) : { plugins: {} };
+    const installedPlugins =
+      capabilities.trusted && typeof inspectPluginsFn === 'function'
+        ? await Promise.resolve(inspectPluginsFn())
+        : [];
+    const pluginReport =
+      capabilities.trusted && cachedHubContext?.pluginReport && effectiveScope === 'project'
+        ? cachedHubContext.pluginReport
+        : buildPluginIntelligenceReport({
+            installedPlugins,
+            entries,
+            cachedOnlineMeta: cache.plugins || {},
+          });
+
+    const autopilotState =
+      typeof getAutopilotStateFn === 'function' ? await Promise.resolve(getAutopilotStateFn()) : null;
+
+    let hasApiKey = false;
+    if (secretStorage && typeof secretStorage.get === 'function') {
+      try {
+        const storedKey = await secretStorage.get(SECRET_ONLINE_API_KEY);
+        hasApiKey = Boolean(typeof storedKey === 'string' && storedKey.trim().length > 0);
+      } catch {
+        hasApiKey = false;
+      }
+    }
 
     // Map .vibelog/media/*.png paths to safe webview URIs scoped to localResourceRoots
     const mediaUriMap = {};
-    for (const e of analysis.entries) {
-      for (const relPath of e.screenshot_paths || []) {
-        if (!mediaUriMap[relPath]) {
-          const full = path.resolve(activeWorkspaceRoot, relPath);
-          const mediaRoot = path.resolve(getTelemetryPaths(activeWorkspaceRoot).mediaDir);
-          const cmpRoot = process.platform === 'win32' ? mediaRoot.toLowerCase() : mediaRoot;
-          const cmpFull = process.platform === 'win32' ? full.toLowerCase() : full;
-          if (cmpFull.startsWith(cmpRoot.endsWith(path.sep) ? cmpRoot : `${cmpRoot}${path.sep}`)) {
-            mediaUriMap[relPath] = activePanel.webview
-              .asWebviewUri(vscode.Uri.file(full))
-              .toString();
+    const mediaBaseRoot = useGlobal && !activeWorkspaceRoot ? effectiveGlobalDir : activeWorkspaceRoot;
+    if (mediaBaseRoot) {
+      for (const e of analysis.entries) {
+        for (const relPath of e.screenshot_paths || []) {
+          if (!mediaUriMap[relPath]) {
+            const full = path.resolve(mediaBaseRoot, relPath);
+            const mediaRoot = path.resolve(getTelemetryPaths(mediaBaseRoot).mediaDir);
+            const cmpRoot = process.platform === 'win32' ? mediaRoot.toLowerCase() : mediaRoot;
+            const cmpFull = process.platform === 'win32' ? full.toLowerCase() : full;
+            if (cmpFull.startsWith(cmpRoot.endsWith(path.sep) ? cmpRoot : `${cmpRoot}${path.sep}`)) {
+              mediaUriMap[relPath] = activePanel.webview
+                .asWebviewUri(vscode.Uri.file(full))
+                .toString();
+            }
           }
         }
       }
@@ -62,9 +228,39 @@ function createDashboardController({
       analysis,
       charts,
       themeName,
+      customAccentHex,
+      density,
       isTrusted: capabilities.trusted,
       mediaUriMap,
+      summaryText,
+      pluginReport,
+      onlineStatus: {
+        enabled: config.online?.enabled === true,
+        allowPluginLookup: config.online?.allowPluginLookup === true,
+        allowAiCoach: config.online?.allowAiCoach === true,
+        hasApiKey,
+      },
+      config,
+      initialTab: requestedTab,
+      projectXray: capabilities.trusted ? cachedHubContext?.projectXray || null : null,
+      graph: capabilities.trusted ? cachedHubContext?.graph || null : null,
+      searchIndex: capabilities.trusted ? cachedHubContext?.searchIndex || null : null,
+      autopilotProfile: autopilotState?.profile || null,
+      autopilotStatus: autopilotState?.status || null,
+      scopeState: {
+        activeScope: effectiveScope,
+        hasWorkspace: Boolean(activeWorkspaceRoot),
+        projectCount: projectEntries.length,
+        globalCount: effectiveGlobalDir ? globalEntries.length : null,
+        fallbackBanner,
+      },
     });
+  }
+
+  async function postToWebview(payload) {
+    if (activePanel && activePanel.webview && typeof activePanel.webview.postMessage === 'function') {
+      await activePanel.webview.postMessage(payload);
+    }
   }
 
   async function handleMessage(msg) {
@@ -74,6 +270,307 @@ function createDashboardController({
 
     if (msg.type === 'refresh') {
       await renderPanel();
+      return;
+    }
+
+    if (msg.type === 'switchScope') {
+      if (msg.scope === 'global' || (msg.scope === 'project' && activeWorkspaceRoot)) {
+        requestedScope = msg.scope;
+        await renderPanel();
+      }
+      return;
+    }
+
+    if (msg.type === 'copySummary') {
+      if (typeof msg.text === 'string' && typeof vscode.env?.clipboard?.writeText === 'function') {
+        await vscode.env.clipboard.writeText(msg.text);
+        vscode.window.showInformationMessage('VibeLog: Plain-English summary copied to clipboard.');
+      }
+      return;
+    }
+
+    if (msg.type === 'switchTheme') {
+      if (
+        typeof msg.theme === 'string' &&
+        ALLOWED_THEMES.has(msg.theme) &&
+        typeof updateUserSettingsFn === 'function'
+      ) {
+        await updateUserSettingsFn({ ui: { theme: msg.theme } });
+        onConfigUpdated?.();
+        await renderPanel();
+      }
+      return;
+    }
+
+    if (msg.type === 'saveSetupStudio') {
+      if (!msg.settings || typeof msg.settings !== 'object' || typeof updateUserSettingsFn !== 'function') {
+        await postToWebview({ type: 'setupSaved', ok: false, error: 'Setup settings unavailable.' });
+        return;
+      }
+
+      const raw = msg.settings;
+      const normalizedEndpoint = normalizeEndpointInput(raw.online?.aiEndpoint || '');
+      if (normalizedEndpoint && !isValidHttpsEndpoint(normalizedEndpoint)) {
+        await postToWebview({
+          type: 'setupSaved',
+          ok: false,
+          error: 'AI endpoint must be a valid https:// URL.',
+        });
+        return;
+      }
+
+      const candidate = {
+        ui: raw.ui,
+        autopilot: raw.autopilot,
+        style: raw.style,
+        rules: raw.rules,
+        ux: raw.ux,
+        scoring: raw.scoring,
+        storage: raw.storage,
+        online: {
+          enabled: Boolean(raw.online?.enabled),
+          allowPluginLookup: Boolean(raw.online?.allowPluginLookup),
+          allowAiCoach: Boolean(raw.online?.allowAiCoach),
+          aiEndpoint: normalizedEndpoint,
+        },
+      };
+
+      const check = resolveConfig({ isTrusted: true, userSettings: candidate });
+      if (check.warnings.length > 0) {
+        await postToWebview({
+          type: 'setupSaved',
+          ok: false,
+          error: check.warnings[0],
+        });
+        return;
+      }
+
+      await updateUserSettingsFn({
+        ui: check.config.ui,
+        autopilot: check.config.autopilot,
+        style: check.config.style,
+        rules: check.config.rules,
+        ux: check.config.ux,
+        scoring: check.config.scoring,
+        storage: check.config.storage,
+        online: check.config.online,
+      });
+      if (msg.autopilotProfile && typeof onSaveAutopilotProfile === 'function') {
+        await onSaveAutopilotProfile(msg.autopilotProfile);
+      }
+      onConfigUpdated?.();
+      requestedTab = 'setup';
+      await renderPanel();
+      await postToWebview({ type: 'setupSaved', ok: true });
+      vscode.window.showInformationMessage('VibeLog: Setup Studio preferences saved to User Settings.');
+      return;
+    }
+
+    if (msg.type === 'toggleAutopilot') {
+      if (typeof onToggleAutopilot === 'function') {
+        const nextStatus = await onToggleAutopilot();
+        requestedTab = 'setup';
+        await renderPanel();
+        await postToWebview({
+          type: 'autopilotToggled',
+          paused: Boolean(nextStatus?.paused),
+          label: nextStatus?.effectiveEnabled
+            ? nextStatus.paused
+              ? 'Paused'
+              : 'Live Autopilot Active'
+            : 'User Setting Off',
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'startLiveAutopilot') {
+      if (typeof onStartLiveAutopilot === 'function') {
+        await onStartLiveAutopilot();
+      } else {
+        requestedTab = 'setup';
+        await renderPanel();
+      }
+      return;
+    }
+
+    if (msg.type === 'searchQuery') {
+      const { config, capabilities } = getResolvedConfig();
+      if (!capabilities.trusted && activeWorkspaceRoot) {
+        await postToWebview({ type: 'searchResult', query: '', totalMatches: 0, results: [] });
+        return;
+      }
+      const { entries } = await resolveEntriesAndStore(config);
+      if (!cachedHubContext && activeWorkspaceRoot && typeof collectHubContextFn === 'function') {
+        cachedHubContext = await collectHubContextFn({ workspaceRoot: activeWorkspaceRoot, entries });
+        cachedHubRoot = activeWorkspaceRoot;
+      }
+      const res = searchAll(cachedHubContext?.searchIndex || null, msg.query || '', {
+        types: Array.isArray(msg.types) ? msg.types : [],
+        limit: 20,
+      });
+      await postToWebview({ type: 'searchResult', ...res });
+      return;
+    }
+
+    if (msg.type === 'offlineChatQuery') {
+      const { config, capabilities } = getResolvedConfig();
+      const { entries } = await resolveEntriesAndStore(config);
+      const analysis = analyzeEntries(entries, config);
+      if (
+        capabilities.trusted &&
+        activeWorkspaceRoot &&
+        !cachedHubContext &&
+        typeof collectHubContextFn === 'function'
+      ) {
+        cachedHubContext = await collectHubContextFn({ workspaceRoot: activeWorkspaceRoot, entries });
+        cachedHubRoot = activeWorkspaceRoot;
+      }
+      const res = answerOfflineChat({
+        question: typeof msg.question === 'string' ? msg.question : '',
+        analysis,
+        coachHistory: cachedHubContext?.coachHistory || null,
+        config,
+        projectXray: capabilities.trusted ? cachedHubContext?.projectXray || null : null,
+        graph: capabilities.trusted ? cachedHubContext?.graph || null : null,
+        searchIndex: capabilities.trusted ? cachedHubContext?.searchIndex || null : null,
+        pluginReport: cachedHubContext?.pluginReport || null,
+      });
+      await postToWebview({ type: 'offlineChatResult', ...res });
+      return;
+    }
+
+    if (msg.type === 'enhanceChatOnline') {
+      const { config, capabilities } = getResolvedConfig();
+      if (!capabilities.trusted || !config.online?.enabled || !config.online?.allowAiCoach) {
+        await postToWebview({
+          type: 'offlineChatResult',
+          mode: 'offline',
+          replyMarkdown:
+            'Online AI enhancement is disabled. Enable User Settings `vibelog.online.enabled` and `vibelog.online.allowAiCoach` first.',
+        });
+        return;
+      }
+      const apiKey =
+        secretStorage && typeof secretStorage.get === 'function'
+          ? await secretStorage.get(SECRET_ONLINE_API_KEY)
+          : '';
+      const { entries } = await resolveEntriesAndStore(config);
+      const analysis = analyzeEntries(entries, config);
+      const summaryPayload = {
+        summary: analysis.summary,
+        rolling: analysis.rolling,
+        projectType: cachedHubContext?.projectXray?.projectType || null,
+        techStack: cachedHubContext?.projectXray?.techStack || [],
+        godNodes: (cachedHubContext?.graph?.godNodes || []).slice(0, 5),
+      };
+      const aiRes = await requestAiDeepCoach({
+        onlineEnabled: true,
+        allowAiCoach: true,
+        question: typeof msg.question === 'string' ? msg.question : '',
+        summaryPayload,
+        endpoint: config.online.aiEndpoint,
+        apiKey,
+        redactor,
+        fetchFn: fetchFn || undefined,
+      });
+      await postToWebview({
+        type: 'offlineChatResult',
+        mode: aiRes.ok ? 'online_ai' : 'offline',
+        replyMarkdown: aiRes.ok
+          ? aiRes.answer
+          : `Online AI Coach unavailable (${aiRes.reason || 'error'}).`,
+      });
+      return;
+    }
+
+    if (msg.type === 'setOnlineApiKey') {
+      if (typeof onSetOnlineApiKey === 'function') {
+        await onSetOnlineApiKey();
+        requestedTab = 'setup';
+        await renderPanel();
+      }
+      return;
+    }
+
+    if (msg.type === 'chooseNotepadFile') {
+      if (typeof onChooseNotepadFile === 'function') {
+        await onChooseNotepadFile();
+        requestedTab = 'setup';
+        await renderPanel();
+      }
+      return;
+    }
+
+    if (msg.type === 'enrichPluginsOnline') {
+      const { config, capabilities } = getResolvedConfig();
+      if (!capabilities.trusted) {
+        await postToWebview({
+          type: 'onlineEnrichResult',
+          message: 'Workspace is untrusted; plugin scan and cache writes are disabled.',
+        });
+        return;
+      }
+      if (!config.online?.enabled || !config.online?.allowPluginLookup) {
+        await postToWebview({
+          type: 'onlineEnrichResult',
+          message: 'Enable Online Mode and Open VSX Lookup in Setup Studio first.',
+        });
+        return;
+      }
+      const installed =
+        typeof inspectPluginsFn === 'function' ? await Promise.resolve(inspectPluginsFn()) : [];
+      const ids = installed.map((p) => p.id);
+      const effectiveGlobalDir =
+        config?.storage?.globalStoreEnabled !== false && typeof getGlobalStoreDir === 'function'
+          ? getGlobalStoreDir()
+          : activeGlobalStoreDir;
+      const cachePath = resolvePluginCachePath(effectiveGlobalDir);
+      const res = await fetchOpenVsxMetadata(ids, {
+        onlineEnabled: true,
+        allowPluginLookup: true,
+        cachePath,
+        clock,
+        fetchFn: fetchFn || undefined,
+      });
+      requestedTab = 'plugins';
+      await renderPanel();
+      await postToWebview({
+        type: 'onlineEnrichResult',
+        message: `Enriched ${Object.keys(res.plugins).length} plugin(s) from Open VSX.`,
+      });
+      return;
+    }
+
+    if (msg.type === 'askAiDeepCoach') {
+      const { config } = getResolvedConfig();
+      if (!config.online?.enabled || !config.online?.allowAiCoach) {
+        await postToWebview({ type: 'aiCoachResult', ok: false, reason: 'ai_coach_disabled' });
+        return;
+      }
+      const apiKey =
+        secretStorage && typeof secretStorage.get === 'function'
+          ? await secretStorage.get(SECRET_ONLINE_API_KEY)
+          : '';
+      const { entries } = await resolveEntriesAndStore(config);
+      const analysis = analyzeEntries(entries, config);
+      const summaryPayload = {
+        summary: analysis.summary,
+        rolling: analysis.rolling,
+        beforeAfterLessons: analysis.beforeAfterLessons,
+        topProblems: (analysis.pareto?.items || []).slice(0, 5),
+      };
+      const aiRes = await requestAiDeepCoach({
+        onlineEnabled: true,
+        allowAiCoach: true,
+        question: typeof msg.question === 'string' ? msg.question : '',
+        summaryPayload,
+        endpoint: config.online.aiEndpoint,
+        apiKey,
+        redactor,
+        fetchFn: fetchFn || undefined,
+      });
+      await postToWebview({ type: 'aiCoachResult', ...aiRes });
       return;
     }
 
@@ -95,6 +592,23 @@ function createDashboardController({
           },
           { clock }
         );
+        if (typeof onMirrorEvent === 'function') {
+          try {
+            const entries = await readEntries(activeWorkspaceRoot);
+            const target = entries.find((e) => e.entry_id === saved.entry_id) || {
+              entry_id: saved.entry_id,
+              workspace_name: path.basename(activeWorkspaceRoot),
+            };
+            await onMirrorEvent({
+              entry: target,
+              eventType: 'attachment',
+              screenshotPaths: [saved.relativePath],
+              eventTimestamp: saved.delta?.event_timestamp,
+            });
+          } catch (mirrorErr) {
+            outputChannel.appendLine(`[notepad-error] ${mirrorErr.message}`);
+          }
+        }
         vscode.window.showInformationMessage(
           `VibeLog: Saved ${saved.relativePath} (${Math.round(saved.bytes / 1024)} KB).`
         );
@@ -120,6 +634,35 @@ function createDashboardController({
         vscode.window.showInformationMessage(
           `VibeLog: Exported ${result.writtenFiles.length} files to ${result.bundleDir}`
         );
+      } else if (msg.type === 'rebuildGraph') {
+        if (typeof collectHubContextFn === 'function') {
+          const { entries } = await resolveEntriesAndStore(getResolvedConfig().config);
+          cachedHubContext = await collectHubContextFn({
+            workspaceRoot: activeWorkspaceRoot,
+            entries,
+            syncHub: true,
+          });
+          cachedHubRoot = activeWorkspaceRoot;
+          await postToWebview({ type: 'graphUpdated', graph: cachedHubContext?.graph || null });
+          await renderPanel();
+        }
+      } else if (msg.type === 'openFileAtNode') {
+        if (typeof msg.filePath === 'string' && msg.filePath.trim()) {
+          const rawRel = msg.filePath.trim();
+          const candidate = path.resolve(activeWorkspaceRoot, rawRel);
+          const realRoot = await fsPromises.realpath(activeWorkspaceRoot);
+          const realTarget = await fsPromises.realpath(candidate);
+          const cmpRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+          const cmpTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+          const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : `${cmpRoot}${path.sep}`;
+          if (!cmpTarget.startsWith(prefix)) {
+            throw new Error('Blocked path traversal outside workspace root');
+          }
+          if (typeof vscode.workspace?.openTextDocument === 'function' && typeof vscode.window?.showTextDocument === 'function') {
+            const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(realTarget));
+            await vscode.window.showTextDocument(doc);
+          }
+        }
       }
     } catch (err) {
       outputChannel.appendLine(`[webview-error] ${err.message}`);
@@ -127,16 +670,34 @@ function createDashboardController({
     }
   }
 
-  async function openDashboard() {
+  async function openDashboard(options = {}) {
+    if (options && typeof options.initialTab === 'string') {
+      requestedTab = options.initialTab;
+    } else {
+      requestedTab = 'overview';
+    }
+
     const workspaceRoot = getWorkspaceRoot();
-    if (!workspaceRoot) {
+    const resolvedCfg = getResolvedConfig();
+    const globalStoreDir =
+      resolvedCfg?.config?.storage?.globalStoreEnabled !== false &&
+      typeof getGlobalStoreDir === 'function'
+        ? getGlobalStoreDir()
+        : null;
+
+    if (!workspaceRoot && !globalStoreDir) {
       vscode.window.showWarningMessage('VibeLog: Open a folder workspace first.');
       return;
     }
 
-    const { mediaDir } = getTelemetryPaths(workspaceRoot);
+    const primaryStoreRoot = workspaceRoot || globalStoreDir;
+    const { mediaDir } = getTelemetryPaths(primaryStoreRoot);
 
-    if (activePanel && activeWorkspaceRoot === workspaceRoot) {
+    if (
+      activePanel &&
+      activeWorkspaceRoot === (workspaceRoot || null) &&
+      activeGlobalStoreDir === (globalStoreDir || null)
+    ) {
       activePanel.reveal(vscode.ViewColumn.One);
       await renderPanel();
       return;
@@ -146,7 +707,9 @@ function createDashboardController({
       activePanel.dispose();
     }
 
-    activeWorkspaceRoot = workspaceRoot;
+    requestedScope = null;
+    activeWorkspaceRoot = workspaceRoot || null;
+    activeGlobalStoreDir = globalStoreDir || null;
     activePanel = vscode.window.createWebviewPanel(
       'vibelog.dashboard',
       'VibeLog Analytics',
@@ -162,21 +725,35 @@ function createDashboardController({
     activePanel.onDidDispose(() => {
       activePanel = null;
       activeWorkspaceRoot = null;
+      activeGlobalStoreDir = null;
+      requestedScope = null;
+      requestedTab = 'overview';
     });
 
-    activePanel.webview.onDidReceiveMessage((msg) => {
+    activePanel.webview.onDidReceiveMessage((msg) =>
       handleMessage(msg).catch((err) => {
         outputChannel.appendLine(`[webview-fatal] ${err.message}`);
-      });
-    });
+      })
+    );
 
     await renderPanel();
   }
 
-  async function refreshIfOpen() {
+  async function refreshIfOpen(options = {}) {
+    if (options && options.hubContext) {
+      cachedHubContext = options.hubContext;
+      cachedHubRoot = activeWorkspaceRoot;
+    } else if (options && options.invalidateHubCache) {
+      cachedHubContext = null;
+    }
     if (activePanel) {
       await renderPanel();
     }
+  }
+
+  function setHubContext(hubContext, workspaceRoot = null) {
+    cachedHubContext = hubContext || null;
+    cachedHubRoot = workspaceRoot || activeWorkspaceRoot;
   }
 
   function dispose() {
@@ -184,6 +761,11 @@ function createDashboardController({
       activePanel.dispose();
       activePanel = null;
       activeWorkspaceRoot = null;
+      activeGlobalStoreDir = null;
+      cachedHubContext = null;
+      cachedHubRoot = null;
+      requestedScope = null;
+      requestedTab = 'overview';
     }
   }
 
@@ -191,9 +773,12 @@ function createDashboardController({
     dispose,
     openDashboard,
     refreshIfOpen,
+    setHubContext,
   };
 }
 
 module.exports = {
+  SECRET_ONLINE_API_KEY,
   createDashboardController,
+  normalizeEndpointInput,
 };

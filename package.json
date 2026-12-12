@@ -2,7 +2,7 @@
   "name": "vibelog",
   "displayName": "VibeLog",
   "description": "Local-first session telemetry, redaction, analytics, and retrospective coach for VS Code and Antigravity IDE.",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "publisher": "vibelog-local",
   "license": "MIT",
   "engines": {
@@ -73,6 +73,57 @@
       {
         "command": "vibelog.proposeGitignore",
         "title": "VibeLog: Add .vibelog/ to .gitignore"
+      },
+      {
+        "command": "vibelog.openPromptBar",
+        "title": "VibeLog: Open Prompt Bar"
+      },
+      {
+        "command": "vibelog.resetOnboarding",
+        "title": "VibeLog: Reset Onboarding"
+      },
+      {
+        "command": "vibelog.chooseNotepadFile",
+        "title": "VibeLog: Choose Notepad File"
+      },
+      {
+        "command": "vibelog.openNotepadFile",
+        "title": "VibeLog: Open in Notepad"
+      },
+      {
+        "command": "vibelog.openSetupStudio",
+        "title": "VibeLog: Open Setup & Theme Studio"
+      },
+      {
+        "command": "vibelog.inspectPlugins",
+        "title": "VibeLog: Inspect Installed Plugins & Impact"
+      },
+      {
+        "command": "vibelog.setOnlineApiKey",
+        "title": "VibeLog: Set Optional Online AI Key (SecretStorage)"
+      },
+      {
+        "command": "vibelog.refreshOnlinePluginInfo",
+        "title": "VibeLog: Enrich Plugin Info (Online Opt-In)"
+      },
+      {
+        "command": "vibelog.start",
+        "title": "VibeLog: Start"
+      },
+      {
+        "command": "vibelog.toggleAutopilot",
+        "title": "VibeLog: Pause / Resume Autopilot"
+      },
+      {
+        "command": "vibelog.revokeMainFolderPermission",
+        "title": "VibeLog: Manage Main Folder Permission"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "vibelog.start",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v"
       }
     ],
     "configuration": {
@@ -89,6 +140,18 @@
           "default": false,
           "scope": "application",
           "description": "Allow automatic capture hooks when explicitly triggered. User/application scope only."
+        },
+        "vibelog.notepad.filePath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional absolute .txt file path to mirror plain-English VibeLog session logs for Windows Notepad. User/application scope only."
+        },
+        "vibelog.storage.globalStoreEnabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Automatically mirror redacted session entries to your personal ~/.vibelog global store across all projects and standalone files. User/application scope only."
         },
         "vibelog.scoring.worked": {
           "type": "number",
@@ -238,13 +301,153 @@
         "vibelog.ui.theme": {
           "type": "string",
           "enum": [
+            "obsidian-teal",
+            "warm-terracotta",
+            "matcha-ink",
+            "midnight-rose",
             "light-editorial",
             "ide-sync",
             "print-ready"
           ],
           "default": "light-editorial",
           "scope": "resource",
-          "description": "Dashboard and chart rendering theme."
+          "description": "Dashboard and chart rendering signature theme."
+        },
+        "vibelog.ui.customAccentHex": {
+          "type": "string",
+          "default": "",
+          "pattern": "^$|^#[0-9A-Fa-f]{6}$",
+          "scope": "resource",
+          "description": "Optional 6-digit hex accent override (#RRGGBB) for Setup & Theme Studio."
+        },
+        "vibelog.ui.density": {
+          "type": "string",
+          "enum": [
+            "comfortable",
+            "compact"
+          ],
+          "default": "comfortable",
+          "scope": "resource",
+          "description": "Dashboard layout spacing density."
+        },
+        "vibelog.autopilot.stages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "capture",
+              "redact",
+              "analyze",
+              "coach",
+              "compound",
+              "export"
+            ]
+          },
+          "default": [
+            "capture",
+            "redact",
+            "analyze",
+            "coach",
+            "compound"
+          ],
+          "scope": "resource",
+          "description": "Ordered VibeLog workflow stages configured in Setup Studio."
+        },
+        "vibelog.style.tone": {
+          "type": "string",
+          "enum": [
+            "concise",
+            "detailed",
+            "coaching"
+          ],
+          "default": "concise",
+          "scope": "resource",
+          "description": "Tone preference for summaries and Coach guidance."
+        },
+        "vibelog.style.detail": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "standard",
+            "comprehensive"
+          ],
+          "default": "standard",
+          "scope": "resource",
+          "description": "Report detail level preference."
+        },
+        "vibelog.style.focus": {
+          "type": "string",
+          "enum": [
+            "balanced",
+            "errors",
+            "velocity",
+            "learning"
+          ],
+          "default": "balanced",
+          "scope": "resource",
+          "description": "Primary optimization focus for insights."
+        },
+        "vibelog.rules.autoStartOnEdit": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Suggest starting a session when editing begins."
+        },
+        "vibelog.rules.autoCompoundPrompt": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Suggest compounding LESSONS.md rules when repeating habits appear."
+        },
+        "vibelog.online.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Master switch for opt-in online features (100% offline when false). User/application scope only."
+        },
+        "vibelog.online.allowPluginLookup": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Allow fetching public Open VSX extension metadata when Online Mode is enabled. User/application scope only."
+        },
+        "vibelog.online.allowAiCoach": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Allow optional BYOK AI Deep Coach using fail-closed redacted telemetry summaries. User/application scope only."
+        },
+        "vibelog.online.aiEndpoint": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional HTTPS API endpoint for BYOK AI Deep Coach. API keys belong only in VS Code SecretStorage. User/application scope only."
+        },
+        "vibelog.ux.autoDetectCommit": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Prompt to end an active session when a Git commit lands in a trusted workspace."
+        },
+        "vibelog.ux.idlePromptMinutes": {
+          "type": "number",
+          "default": 20,
+          "minimum": 5,
+          "maximum": 120,
+          "scope": "resource",
+          "description": "Minutes of editor inactivity during an active session before prompting."
+        },
+        "vibelog.ux.hudEnabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Show the live VibeLog Status Bar HUD."
+        },
+        "vibelog.autopilot.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Allow hands-free VibeLog Autopilot to run configured pipeline stages on saved edits, idle timeouts, and Git commits in trusted workspaces. User/application scope only."
         }
       }
     }

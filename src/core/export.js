@@ -222,6 +222,129 @@ function buildReportMarkdown(analysis, options = {}) {
   return lines.join('\n');
 }
 
+function sanitizePlainText(value) {
+  return String(value ?? '')
+    .replace(/\u2014/g, '-')
+    .replace(/[`*#]/g, '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Generates a plain-English summary.txt report free of Markdown formatting and
+ * internal terminology, referencing the flat export folder structure.
+ *
+ * @param {Array<Record<string, any>>} [entries]
+ * @param {Record<string, any> | null} [analysisResult]
+ * @returns {string}
+ */
+function generateSummaryText(entries = [], analysisResult = null) {
+  const analysis = analysisResult || analyzeEntries(Array.isArray(entries) ? entries : [], DEFAULT_CONFIG);
+  const s = analysis.summary;
+  const r = analysis.rolling;
+  const ba = analysis.beforeAfterLessons;
+  const paretoItems = Array.isArray(analysis.pareto?.items) ? analysis.pareto.items : [];
+
+  const meanText = s.overallMeanScore !== null ? `${s.overallMeanScore.toFixed(1)} out of 100` : 'not enough rated sessions yet';
+  let trendSentence = 'Not enough recent history yet to compare two weekly windows.';
+  if (r.delta !== null && r.latestMean !== null && r.priorMean !== null) {
+    const dir = r.delta > 0 ? 'up' : r.delta < 0 ? 'down' : 'steady at';
+    const diffPts = Math.abs(r.delta).toFixed(1);
+    trendSentence =
+      r.delta === 0
+        ? `Your recent 7-day average held ${dir} ${r.latestMean.toFixed(1)}.`
+        : `Your recent 7-day average moved ${dir} ${diffPts} points (${r.priorMean.toFixed(1)} to ${r.latestMean.toFixed(1)}).`;
+  }
+
+  const fixedText =
+    s.totalEntries === 0
+      ? 'No coding sessions recorded yet.'
+      : s.totalErrorsFixed > 0
+        ? `You cleared ${s.totalErrorsFixed} compiler or lint error(s) across ${s.totalEntries} recorded session(s).`
+        : `No cleared errors were recorded across ${s.totalEntries} session(s) yet.`;
+
+  const hurtReasons = [];
+  if (s.totalErrorsAdded > 0) {
+    hurtReasons.push(`New errors introduced: ${s.totalErrorsAdded} total across your sessions.`);
+  }
+  if (s.retryCount > 0) {
+    hurtReasons.push(`Repeated back-to-back attempts: ${s.retryCount} session(s) repeated similar wording closely in time.`);
+  }
+  if (paretoItems.length > 0) {
+    const topCategories = paretoItems
+      .slice(0, 3)
+      .map((item) => `${sanitizePlainText(item.category)} (${item.impact.toFixed(1)} pts)`)
+      .join(', ');
+    hurtReasons.push(`Top point-loss areas: ${topCategories}.`);
+  }
+  if (hurtReasons.length === 0) {
+    hurtReasons.push(
+      s.totalEntries === 0
+        ? 'No score deductions recorded yet.'
+        : 'No major errors or repeated attempts hurt your score.'
+    );
+  }
+
+  const patternLines = [];
+  if (s.totalEntries === 0) {
+    patternLines.push('- Start a coding session when working with AI to build your personal trend.');
+  } else {
+    patternLines.push(`- Very short prompts recorded: ${s.vagueCount} out of ${s.totalEntries} session(s).`);
+    patternLines.push(`- Repeated follow-up prompts recorded: ${s.retryCount} out of ${s.totalEntries} session(s).`);
+    if (s.scoredEntries < s.totalEntries) {
+      patternLines.push(`- Rated sessions: ${s.scoredEntries} out of ${s.totalEntries}. Rate sessions to track score changes.`);
+    }
+  }
+
+  let nextTip = 'Start your next session with the file name and desired test outcome.';
+  if (s.vagueCount >= 2) {
+    nextTip = 'Include a target file path and expected behavior in prompts so you stay clear on scope.';
+  } else if (s.retryCount >= 1) {
+    nextTip = 'Paste the exact compiler or test message before retrying a prompt that did not land cleanly.';
+  } else if (paretoItems.length > 0) {
+    nextTip = `Check for ${sanitizePlainText(paretoItems[0].category)} issues before marking a task complete.`;
+  }
+
+  let lessonsStatusText = 'Not enough sessions before and after adding LESSONS.md to compare yet.';
+  if (ba.eligible && ba.beforeMean !== null && ba.afterMean !== null && ba.delta !== null) {
+    const deltaPrefix = ba.delta >= 0 ? '+' : '-';
+    lessonsStatusText = `Sessions after adding LESSONS.md averaged ${ba.afterMean.toFixed(1)} vs ${ba.beforeMean.toFixed(1)} before (${deltaPrefix}${Math.abs(ba.delta).toFixed(1)} pts; association only, not proof of cause).`;
+  } else if (ba.lessonVersion) {
+    lessonsStatusText = `LESSONS.md is active (before=${ba.beforeCount}, after=${ba.afterCount}; needs at least ${ba.minEntriesPerSide} rated sessions on both sides).`;
+  }
+
+  const lines = [
+    'VIBELOG SESSION SUMMARY',
+    '=======================',
+    '',
+    'THE SHORT VERSION',
+    `Sessions recorded: ${s.totalEntries} (rated: ${s.scoredEntries})`,
+    `Average score: ${meanText}`,
+    trendSentence,
+    '',
+    'WHAT YOU FIXED',
+    fixedText,
+    '',
+    'WHAT HURT YOUR SCORE',
+    ...hurtReasons,
+    '',
+    'YOUR PATTERNS',
+    ...patternLines,
+    '',
+    'ONE THING TO TRY',
+    nextTip,
+    '',
+    'LESSONS.MD STATUS',
+    lessonsStatusText,
+    '',
+    'Full data: telemetry.json',
+    'Charts:    this export folder (.svg and .png files)',
+    '',
+  ];
+
+  return lines.join('\n');
+}
+
 async function createUniqueBundleDir(exportsRoot, baseStamp) {
   await fs.mkdir(exportsRoot, { recursive: true });
   let candidate = path.join(exportsRoot, baseStamp);
@@ -259,12 +382,13 @@ async function createUniqueBundleDir(exportsRoot, baseStamp) {
 async function exportReportBundle(workspaceRoot, entries, config = DEFAULT_CONFIG, options = {}) {
   const clock = options.clock || createClock();
   const theme = config?.ui?.theme || DEFAULT_CONFIG.ui.theme;
+  const customAccentHex = config?.ui?.customAccentHex || '';
   const analysis = analyzeEntries(entries, config, {
     referenceDateKey: options.referenceDateKey,
     lessonChangeTimestamp: options.lessonChangeTimestamp,
   });
 
-  const charts = renderAllCharts(analysis, { theme });
+  const charts = renderAllCharts(analysis, { theme, customAccentHex });
   const exportsRoot = path.join(workspaceRoot, '.vibelog', 'exports');
   const bundleDir = await createUniqueBundleDir(exportsRoot, clock.nowSafeStamp());
 
@@ -331,6 +455,11 @@ async function exportReportBundle(workspaceRoot, entries, config = DEFAULT_CONFI
   await fs.writeFile(mdPath, reportMd, 'utf8');
   writtenFiles.push('report.md');
 
+  const summaryTxt = generateSummaryText(analysis.entries, analysis);
+  const summaryPath = assertPathInsideDir(bundleDir, path.join(bundleDir, 'summary.txt'));
+  await fs.writeFile(summaryPath, summaryTxt, 'utf8');
+  writtenFiles.push('summary.txt');
+
   return {
     bundleDir,
     writtenFiles: writtenFiles.sort(),
@@ -373,6 +502,7 @@ module.exports = {
   buildTelemetryCsv,
   exportReportBundle,
   formatCsvCell,
+  generateSummaryText,
   neutralizeFormulaString,
   quoteCsvRfc4180,
   saveSingleChartAsset,

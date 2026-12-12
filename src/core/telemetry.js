@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { getGlobalStoreDir } = require('./config');
 const { withWriteLock } = require('./lock');
 const { createClock } = require('./time');
 
@@ -37,13 +38,19 @@ const VALID_EVENT_TYPES = new Set([
   'session_end',
   'rating',
   'attachment',
+  'note',
   'migration',
 ]);
 const VALID_IDES = new Set(['vscode', 'antigravity']);
 const VALID_RATINGS = new Set(['worked', 'partly', 'failed']);
+const VALID_CATEGORIES = new Set(['issue', 'upgrade', 'feature', 'setup', 'other']);
 
 function getTelemetryPaths(workspaceRoot) {
-  const vibelogDir = path.join(workspaceRoot, '.vibelog');
+  const resolved = path.resolve(workspaceRoot);
+  const vibelogDir =
+    path.basename(resolved).toLowerCase() === '.vibelog'
+      ? resolved
+      : path.join(resolved, '.vibelog');
   return {
     vibelogDir,
     telemetryPath: path.join(vibelogDir, 'telemetry.jsonl'),
@@ -52,6 +59,22 @@ function getTelemetryPaths(workspaceRoot) {
     mediaDir: path.join(vibelogDir, 'media'),
     backupsDir: path.join(vibelogDir, 'backups'),
   };
+}
+
+/**
+ * Returns true if `rootA` and `rootB` resolve to the exact same `.vibelog` directory.
+ *
+ * @param {string | null | undefined} rootA
+ * @param {string | null | undefined} rootB
+ * @returns {boolean}
+ */
+function isSameStoreDir(rootA, rootB) {
+  if (!rootA || !rootB) {
+    return false;
+  }
+  const dirA = getTelemetryPaths(rootA).vibelogDir;
+  const dirB = getTelemetryPaths(rootB).vibelogDir;
+  return process.platform === 'win32' ? dirA.toLowerCase() === dirB.toLowerCase() : dirA === dirB;
 }
 
 function normalizeIde(ide) {
@@ -74,6 +97,68 @@ function normalizeRating(rating) {
     return rating;
   }
   return null;
+}
+
+/**
+ * Normalizes an optional entry category to one of the supported values or `null`.
+ *
+ * @param {unknown} category
+ * @returns {'issue' | 'upgrade' | 'feature' | 'setup' | 'other' | null}
+ */
+function normalizeCategory(category) {
+  if (typeof category === 'string') {
+    const clean = category.trim().toLowerCase();
+    if (VALID_CATEGORIES.has(clean)) {
+      return clean;
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalizes an optional plain-English summary string to non-empty trimmed text or `null`.
+ *
+ * @param {unknown} summary
+ * @returns {string | null}
+ */
+function normalizeSummary(summary) {
+  if (typeof summary === 'string') {
+    const clean = summary.trim();
+    return clean.length > 0 ? clean : null;
+  }
+  return null;
+}
+
+/**
+ * Normalizes an ordered list of step strings, trimming whitespace and dropping blanks.
+ *
+ * @param {unknown} steps
+ * @returns {string[]}
+ */
+function normalizeSteps(steps) {
+  if (!Array.isArray(steps)) {
+    return [];
+  }
+  const out = [];
+  for (const item of steps) {
+    if (typeof item === 'string') {
+      const clean = item.trim();
+      if (clean.length > 0) {
+        out.push(clean);
+      }
+    }
+  }
+  return out;
+}
+
+const VALID_RATING_SOURCES = new Set(['user', 'auto']);
+
+function normalizeRatingSource(source) {
+  if (typeof source !== 'string') {
+    return null;
+  }
+  const clean = source.trim().toLowerCase();
+  return VALID_RATING_SOURCES.has(clean) ? clean : null;
 }
 
 function normalizeTags(tags) {
@@ -127,6 +212,19 @@ function normalizeGit(git) {
   };
 }
 
+function normalizeSourceCounts(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof k === 'string' && k.trim() && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      out[k.trim().toLowerCase()] = Math.floor(v);
+    }
+  }
+  return out;
+}
+
 function normalizeDiagnostics(diagnostics) {
   const d = diagnostics && typeof diagnostics === 'object' ? diagnostics : {};
   return {
@@ -137,6 +235,17 @@ function normalizeDiagnostics(diagnostics) {
     error_codes_added: Array.isArray(d.error_codes_added)
       ? d.error_codes_added.filter((c) => typeof c === 'string')
       : [],
+    diagnostic_sources_fixed: normalizeSourceCounts(d.diagnostic_sources_fixed),
+    diagnostic_sources_added: normalizeSourceCounts(d.diagnostic_sources_added),
+  };
+}
+
+function normalizePluginsSnapshot(plugins) {
+  const p = plugins && typeof plugins === 'object' ? plugins : {};
+  return {
+    active_at_start: normalizeStringArray(p.active_at_start),
+    active_at_end: normalizeStringArray(p.active_at_end),
+    activated_in_session: normalizeStringArray(p.activated_in_session),
   };
 }
 
@@ -161,17 +270,23 @@ function createEmptyEntry(entryId) {
     capture_source: 'manual',
     git: normalizeGit(null),
     diagnostics: normalizeDiagnostics(null),
+    plugins: normalizePluginsSnapshot(null),
     prompt: null,
     output: null,
     prompt_chars: 0,
     output_chars: 0,
     rating: null,
+    rating_source: null,
     score: null,
     score_breakdown: null,
     flags: { vague: false, retry: false },
     tags: [],
+    category: null,
+    summary: null,
+    steps: [],
     lesson_version: null,
     screenshot_paths: [],
+    notes: [],
   };
 }
 
@@ -192,6 +307,23 @@ function sanitizeMirrorBody(text) {
     return '';
   }
   return text.replace(/\r\n/g, '\n').replace(/^=====$/gm, '\\=====');
+}
+
+function formatOptionalStructuredMirrorLines({ category, summary, steps }) {
+  const lines = [];
+  if (category) {
+    lines.push(`CATEGORY: ${sanitizeHeaderValue(category)}`);
+  }
+  if (summary) {
+    lines.push('SUMMARY:', sanitizeMirrorBody(summary));
+  }
+  if (Array.isArray(steps) && steps.length > 0) {
+    lines.push('STEPS:');
+    steps.forEach((step, idx) => {
+      lines.push(`${idx + 1}. ${sanitizeMirrorBody(String(step))}`);
+    });
+  }
+  return lines;
 }
 
 function formatMirrorEntryBlock(entry) {
@@ -216,6 +348,12 @@ function formatMirrorEntryBlock(entry) {
     `flags=${flagNames.length > 0 ? flagNames.join(',') : 'none'}`,
   ].join(' ');
 
+  const structuredLines = formatOptionalStructuredMirrorLines({
+    category: entry.category,
+    summary: entry.summary,
+    steps: entry.steps,
+  });
+
   return [
     headerLine,
     metaLine,
@@ -223,12 +361,25 @@ function formatMirrorEntryBlock(entry) {
     sanitizeMirrorBody(entry.prompt),
     '[output]',
     sanitizeMirrorBody(entry.output),
+    ...structuredLines,
     '=====',
     '',
   ].join('\n');
 }
 
-function formatMirrorUpdateBlock({ entry_id, ts, event_type, rating, score, tags, screenshot_paths }) {
+function formatMirrorUpdateBlock({
+  entry_id,
+  ts,
+  event_type,
+  rating,
+  score,
+  tags,
+  screenshot_paths,
+  note,
+  category,
+  summary,
+  steps,
+}) {
   const parts = [];
   if (rating !== undefined) {
     parts.push(`rating=${sanitizeHeaderValue(rating, 'unrated')}`);
@@ -246,10 +397,16 @@ function formatMirrorUpdateBlock({ entry_id, ts, event_type, rating, score, tags
       `screenshots=${Array.isArray(screenshot_paths) && screenshot_paths.length > 0 ? screenshot_paths.map((p) => sanitizeHeaderValue(p, '')).join(',') : 'none'}`
     );
   }
+  if (note !== undefined) {
+    parts.push(`note=${sanitizeHeaderValue(note, '')}`);
+  }
+
+  const structuredLines = formatOptionalStructuredMirrorLines({ category, summary, steps });
 
   return [
     `[UPDATE entry_id=${sanitizeHeaderValue(entry_id)} ts=${sanitizeHeaderValue(ts)} event=${sanitizeHeaderValue(event_type)}]`,
     parts.join(' ') || 'updated=true',
+    ...structuredLines,
     '=====',
     '',
   ].join('\n');
@@ -292,7 +449,8 @@ function replayTelemetryRecords(records, options = {}) {
       continue;
     }
 
-    const isCompactDelta = raw.event_type === 'rating' || raw.event_type === 'attachment';
+    const isCompactDelta =
+      raw.event_type === 'rating' || raw.event_type === 'attachment' || raw.event_type === 'note';
     let entry = byId.get(raw.entry_id);
     const isNew = !entry;
 
@@ -385,6 +543,33 @@ function replayTelemetryRecords(records, options = {}) {
               errors_fixed: nextDiag.errors_fixed,
               errors_added: nextDiag.errors_added,
               error_codes_added: nextDiag.error_codes_added,
+              diagnostic_sources_fixed:
+                Object.keys(nextDiag.diagnostic_sources_fixed).length > 0
+                  ? nextDiag.diagnostic_sources_fixed
+                  : entry.diagnostics.diagnostic_sources_fixed || {},
+              diagnostic_sources_added:
+                Object.keys(nextDiag.diagnostic_sources_added).length > 0
+                  ? nextDiag.diagnostic_sources_added
+                  : entry.diagnostics.diagnostic_sources_added || {},
+            };
+      }
+      if (raw.plugins !== undefined && (isNew || raw.plugins !== null)) {
+        const nextPlugins = normalizePluginsSnapshot(raw.plugins);
+        entry.plugins = isNew
+          ? nextPlugins
+          : {
+              active_at_start:
+                nextPlugins.active_at_start.length > 0
+                  ? nextPlugins.active_at_start
+                  : entry.plugins.active_at_start,
+              active_at_end:
+                nextPlugins.active_at_end.length > 0
+                  ? nextPlugins.active_at_end
+                  : entry.plugins.active_at_end,
+              activated_in_session: normalizeStringArray([
+                ...(entry.plugins.activated_in_session || []),
+                ...nextPlugins.activated_in_session,
+              ]),
             };
       }
 
@@ -430,6 +615,12 @@ function replayTelemetryRecords(records, options = {}) {
 
     // Fields updatable by both full events and compact delta events
     if (raw.rating !== undefined) entry.rating = normalizeRating(raw.rating);
+    if (raw.rating_source !== undefined && raw.rating_source !== null) {
+      const normalizedSource = normalizeRatingSource(raw.rating_source);
+      if (normalizedSource !== null) {
+        entry.rating_source = normalizedSource;
+      }
+    }
     if (raw.score !== undefined) entry.score = raw.score;
     if (raw.score_breakdown !== undefined) entry.score_breakdown = raw.score_breakdown;
     if (raw.flags !== undefined && raw.flags && typeof raw.flags === 'object') {
@@ -439,12 +630,36 @@ function replayTelemetryRecords(records, options = {}) {
       };
     }
     if (raw.tags !== undefined) entry.tags = normalizeTags(raw.tags);
+    if (raw.category !== undefined && raw.category !== null) {
+      const normalizedCategory = normalizeCategory(raw.category);
+      if (normalizedCategory !== null) {
+        entry.category = normalizedCategory;
+      }
+    }
+    if (raw.summary !== undefined && raw.summary !== null) {
+      const normalizedSummary = normalizeSummary(raw.summary);
+      if (normalizedSummary !== null) {
+        entry.summary = normalizedSummary;
+      }
+    }
+    if (Array.isArray(raw.steps) && raw.steps.length > 0) {
+      const normalizedSteps = normalizeSteps(raw.steps);
+      if (normalizedSteps.length > 0) {
+        entry.steps = normalizedSteps;
+      }
+    }
     if (raw.screenshot_paths !== undefined) {
       const merged = new Set(entry.screenshot_paths);
       for (const p of normalizeStringArray(raw.screenshot_paths, true)) {
         merged.add(p);
       }
       entry.screenshot_paths = Array.from(merged);
+    }
+    if (typeof raw.note_text === 'string' && raw.note_text.length > 0) {
+      entry.notes.push({
+        ts: raw.event_timestamp || raw.timestamp || null,
+        text: raw.note_text,
+      });
     }
   }
 
@@ -555,10 +770,28 @@ async function redactIncomingFields(redactor, payload) {
     }
   }
 
+  const normalizedSummary = normalizeSummary(payload.summary);
+  const redactedSummary =
+    normalizedSummary !== null ? (await redactor.redactText(normalizedSummary)).text : null;
+
+  const redactedSteps = [];
+  if (Array.isArray(payload.steps)) {
+    for (const step of payload.steps) {
+      if (typeof step === 'string' && step.trim()) {
+        const res = await redactor.redactText(step.trim());
+        if (res.text.trim()) {
+          redactedSteps.push(res.text);
+        }
+      }
+    }
+  }
+
   return {
     prompt: redactedPrompt,
     output: redactedOutput,
     tags: normalizeTags(redactedTags),
+    summary: redactedSummary,
+    steps: redactedSteps,
   };
 }
 
@@ -603,11 +836,13 @@ async function appendEntry(workspaceRoot, input, deps) {
     capture_source: typeof input.capture_source === 'string' ? input.capture_source : 'manual',
     git: normalizeGit(input.git),
     diagnostics: normalizeDiagnostics(input.diagnostics),
+    plugins: normalizePluginsSnapshot(input.plugins),
     prompt: redacted.prompt,
     output: redacted.output,
     prompt_chars: typeof redacted.prompt === 'string' ? redacted.prompt.length : 0,
     output_chars: typeof redacted.output === 'string' ? redacted.output.length : 0,
     rating: normalizeRating(input.rating),
+    rating_source: normalizeRatingSource(input.rating_source),
     score: typeof input.score === 'number' && Number.isFinite(input.score) ? input.score : null,
     score_breakdown: input.score_breakdown ?? null,
     flags: {
@@ -615,6 +850,9 @@ async function appendEntry(workspaceRoot, input, deps) {
       retry: Boolean(input.flags && input.flags.retry),
     },
     tags: redacted.tags,
+    category: normalizeCategory(input.category),
+    summary: redacted.summary,
+    steps: redacted.steps,
     lesson_version: resolvedLessonVersion,
     screenshot_paths: normalizeStringArray(input.screenshot_paths, true),
   };
@@ -645,6 +883,9 @@ async function appendEntry(workspaceRoot, input, deps) {
           score: record.score,
           tags: record.tags,
           screenshot_paths: record.screenshot_paths,
+          category: record.category,
+          summary: record.summary,
+          steps: record.steps,
         });
         await fs.appendFile(logPath, updateBlock, 'utf8');
       } else {
@@ -686,6 +927,7 @@ async function appendRatingUpdate(workspaceRoot, update, deps) {
     event_type: 'rating',
     event_timestamp: ts,
     ...(update.rating !== undefined ? { rating: normalizeRating(update.rating) } : {}),
+    ...(update.rating_source !== undefined ? { rating_source: normalizeRatingSource(update.rating_source) } : {}),
     ...(validScore !== undefined ? { score: validScore } : {}),
     ...(update.score_breakdown !== undefined ? { score_breakdown: update.score_breakdown } : {}),
     ...(cleanTags !== undefined ? { tags: cleanTags } : {}),
@@ -782,24 +1024,475 @@ async function appendAttachmentUpdate(workspaceRoot, update, deps) {
   return delta;
 }
 
+/**
+ * Appends a compact `note` delta record to `.vibelog/telemetry.jsonl` and
+ * a compact `[UPDATE ...]` block to `.vibelog/log.txt` under `.write.lock`
+ * after fail-closed secret redaction.
+ *
+ * @param {string} workspaceRoot
+ * @param {string} entryId
+ * @param {string} noteText
+ * @param {{ redactor: any, clock?: ReturnType<typeof createClock>, lockOptions?: Record<string, any>, event_timestamp?: string }} [options]
+ */
+async function appendNoteUpdate(workspaceRoot, entryId, noteText, options = {}) {
+  const { redactor, clock = createClock(), lockOptions = {} } = options || {};
+  if (typeof entryId !== 'string' || entryId.trim().length === 0) {
+    throw new Error('appendNoteUpdate requires a valid entry_id');
+  }
+  if (typeof noteText !== 'string' || noteText.trim().length === 0) {
+    throw new Error('appendNoteUpdate requires non-empty note text');
+  }
+
+  // Redact incoming note BEFORE acquiring lock or touching disk (fail-closed)
+  const redacted = await redactIncomingFields(redactor, { prompt: noteText.trim() });
+  const ts = options.event_timestamp || clock.nowIso();
+
+  const delta = {
+    schema_version: SCHEMA_VERSION,
+    entry_id: entryId,
+    event_type: 'note',
+    event_timestamp: ts,
+    note_text: redacted.prompt,
+  };
+
+  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(workspaceRoot);
+  await fs.mkdir(vibelogDir, { recursive: true });
+
+  await withWriteLock(
+    lockPath,
+    async () => {
+      const existing = await readRawTelemetryRecords(telemetryPath);
+      const exists = existing.some((r) => r.entry_id === entryId);
+      if (!exists) {
+        throw new Error(`Cannot add note to unknown entry_id: ${entryId}`);
+      }
+
+      const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+      await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
+      await fs.appendFile(
+        logPath,
+        formatMirrorUpdateBlock({
+          entry_id: entryId,
+          ts,
+          event_type: 'note',
+          note: delta.note_text,
+        }),
+        'utf8'
+      );
+    },
+    lockOptions
+  );
+
+  return delta;
+}
+
+function toBaseMirroredRecord(entry, workspaceNameFallback = null) {
+  const hasNotes = Array.isArray(entry.notes) && entry.notes.length > 0;
+  const record = {
+    schema_version: SCHEMA_VERSION,
+    entry_id: entry.entry_id,
+    event_type: VALID_EVENT_TYPES.has(entry.event_type) ? entry.event_type : 'session_end',
+    timestamp: entry.timestamp || entry.started_at || entry.event_timestamp || null,
+    event_timestamp: entry.event_timestamp || entry.timestamp || null,
+    duration_sec:
+      typeof entry.duration_sec === 'number' && Number.isFinite(entry.duration_sec)
+        ? entry.duration_sec
+        : null,
+    session_id: entry.session_id ?? null,
+    retry_chain_id: entry.retry_chain_id ?? null,
+    ide: normalizeIde(entry.ide),
+    model: normalizeModel(entry.model),
+    workspace_name: entry.workspace_name || workspaceNameFallback || null,
+    active_file: entry.active_file ?? null,
+    language: entry.language ?? null,
+    capture_source: entry.capture_source || 'manual',
+    git: normalizeGit(entry.git),
+    diagnostics: normalizeDiagnostics(entry.diagnostics),
+    plugins: normalizePluginsSnapshot(entry.plugins),
+    prompt: entry.prompt ?? null,
+    output: entry.output ?? null,
+    prompt_chars: typeof entry.prompt === 'string' ? entry.prompt.length : entry.prompt_chars ?? 0,
+    output_chars: typeof entry.output === 'string' ? entry.output.length : entry.output_chars ?? 0,
+    rating: normalizeRating(entry.rating),
+    score: typeof entry.score === 'number' && Number.isFinite(entry.score) ? entry.score : null,
+    score_breakdown: entry.score_breakdown ?? null,
+    flags: {
+      vague: Boolean(entry.flags && entry.flags.vague),
+      retry: Boolean(entry.flags && entry.flags.retry),
+    },
+    tags: normalizeTags(entry.tags),
+    category: normalizeCategory(entry.category),
+    summary: normalizeSummary(entry.summary),
+    steps: normalizeSteps(entry.steps),
+    lesson_version: entry.lesson_version ?? null,
+    screenshot_paths: normalizeStringArray(entry.screenshot_paths, true),
+  };
+
+  const noteDeltas = hasNotes
+    ? entry.notes
+        .filter((n) => n && typeof n.text === 'string' && n.text.trim())
+        .map((n) => ({
+          schema_version: SCHEMA_VERSION,
+          entry_id: entry.entry_id,
+          event_type: 'note',
+          event_timestamp: n.ts || record.event_timestamp,
+          note_text: n.text,
+        }))
+    : [];
+
+  return { record, noteDeltas };
+}
+
+/**
+ * Mirrors an already-redacted telemetry record or compact delta into
+ * `targetStoreRoot` under that store's own atomic `.write.lock`.
+ *
+ * @param {string} targetStoreRoot
+ * @param {Record<string, any>} payload
+ * @param {{ lockOptions?: Record<string, any> }} [options]
+ */
+async function mirrorTelemetryToStore(targetStoreRoot, payload, options = {}) {
+  const { lockOptions = {} } = options || {};
+  if (!targetStoreRoot || !payload || typeof payload.entry_id !== 'string' || !payload.entry_id) {
+    return { written: false, skipped: true, reason: 'invalid_payload' };
+  }
+
+  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(targetStoreRoot);
+  await fs.mkdir(vibelogDir, { recursive: true });
+
+  let didWrite = false;
+  await withWriteLock(
+    lockPath,
+    async () => {
+      const existing = await readRawTelemetryRecords(telemetryPath);
+      const hasEntry = existing.some((r) => r.entry_id === payload.entry_id);
+      const isDelta =
+        payload.event_type === 'note' ||
+        payload.event_type === 'rating' ||
+        payload.event_type === 'attachment';
+
+      if (!isDelta && hasEntry) {
+        const sameEvent = existing.some(
+          (r) =>
+            r.entry_id === payload.entry_id &&
+            r.event_type === payload.event_type &&
+            (r.event_timestamp || r.timestamp) === (payload.event_timestamp || payload.timestamp)
+        );
+        if (sameEvent) {
+          return;
+        }
+      }
+
+      const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+      await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(payload)}\n`, 'utf8');
+
+      if (hasEntry && (isDelta || payload.event_type === 'session_end')) {
+        const updateBlock = formatMirrorUpdateBlock({
+          entry_id: payload.entry_id,
+          ts: payload.event_timestamp || payload.timestamp,
+          event_type: payload.event_type,
+          rating: payload.rating,
+          score: payload.score,
+          tags: payload.tags,
+          screenshot_paths: payload.screenshot_paths,
+          note: payload.note_text,
+          category: payload.category,
+          summary: payload.summary,
+          steps: payload.steps,
+        });
+        await fs.appendFile(logPath, updateBlock, 'utf8');
+      } else {
+        await fs.appendFile(logPath, formatMirrorEntryBlock(payload), 'utf8');
+      }
+      didWrite = true;
+    },
+    lockOptions
+  );
+
+  return { written: didWrite, skipped: !didWrite, telemetryPath };
+}
+
+/**
+ * Mirrors a trusted workspace session event (`session_end`, `note`, `rating`,
+ * or `attachment`) into the global store without nesting locks. If `entry_id`
+ * does not exist in `globalStoreDir` yet, writes the full replayed entry first
+ * so the global store never receives orphan partial deltas.
+ *
+ * @param {string} globalStoreDir
+ * @param {string | null} workspaceRoot
+ * @param {Record<string, any>} payload
+ * @param {{ lockOptions?: Record<string, any> }} [options]
+ */
+async function mirrorWorkspaceEventToGlobalStore(globalStoreDir, workspaceRoot, payload = {}, options = {}) {
+  const { lockOptions = {} } = options || {};
+  if (!globalStoreDir) {
+    return { written: false, skipped: true, reason: 'not_configured' };
+  }
+  if (workspaceRoot && isSameStoreDir(workspaceRoot, globalStoreDir)) {
+    return { written: false, skipped: true, reason: 'same_store' };
+  }
+
+  const entryId = payload.entry?.entry_id || payload.entry_id;
+  if (typeof entryId !== 'string' || !entryId) {
+    return { written: false, skipped: true, reason: 'missing_entry_id' };
+  }
+
+  const eventType = payload.eventType || payload.entry?.event_type || 'session_end';
+  const fallbackWsName =
+    payload.entry?.workspace_name || (workspaceRoot ? path.basename(workspaceRoot) : 'standalone');
+
+  let fullEntry = payload.entry && typeof payload.entry === 'object' ? { ...payload.entry } : null;
+  if (workspaceRoot) {
+    const wsEntries = await readEntries(workspaceRoot).catch(() => []);
+    const found = wsEntries.find((e) => e.entry_id === entryId);
+    if (found) {
+      fullEntry = {
+        ...found,
+        ...(fullEntry || {}),
+        prompt: found.prompt ?? fullEntry?.prompt ?? null,
+        output: fullEntry?.output !== undefined ? fullEntry.output : found.output,
+        workspace_name: fullEntry?.workspace_name || found.workspace_name || fallbackWsName,
+        git: found.git && (found.git.branch || found.git.head_before || found.git.head_after) ? found.git : fullEntry?.git,
+        diagnostics: found.diagnostics || fullEntry?.diagnostics,
+        notes: Array.isArray(found.notes) && found.notes.length > 0 ? found.notes : fullEntry?.notes || [],
+      };
+    }
+  }
+
+  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(globalStoreDir);
+  await fs.mkdir(vibelogDir, { recursive: true });
+
+  let writtenRecords = 0;
+  await withWriteLock(
+    lockPath,
+    async () => {
+      const existing = await readRawTelemetryRecords(telemetryPath);
+      const hasEntry = existing.some((r) => r.entry_id === entryId);
+
+      if (!hasEntry) {
+        const source = fullEntry || { entry_id: entryId, event_type: eventType };
+        const { record, noteDeltas } = toBaseMirroredRecord(source, fallbackWsName);
+        if (eventType === 'session_end') {
+          record.event_type = 'session_end';
+          if (payload.rating !== undefined) record.rating = normalizeRating(payload.rating);
+          if (payload.score !== undefined) record.score = payload.score;
+        }
+        const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+        await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(record)}\n`, 'utf8');
+        await fs.appendFile(logPath, formatMirrorEntryBlock(record), 'utf8');
+        writtenRecords += 1;
+
+        for (const nd of noteDeltas) {
+          const ndPrefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+          await fs.appendFile(telemetryPath, `${ndPrefix}${JSON.stringify(nd)}\n`, 'utf8');
+          await fs.appendFile(
+            logPath,
+            formatMirrorUpdateBlock({
+              entry_id: entryId,
+              ts: nd.event_timestamp,
+              event_type: 'note',
+              note: nd.note_text,
+            }),
+            'utf8'
+          );
+          writtenRecords += 1;
+        }
+        return;
+      }
+
+      if (eventType === 'note' && typeof payload.noteText === 'string' && payload.noteText.trim()) {
+        const delta = {
+          schema_version: SCHEMA_VERSION,
+          entry_id: entryId,
+          event_type: 'note',
+          event_timestamp: payload.eventTimestamp || fullEntry?.event_timestamp || null,
+          note_text: payload.noteText,
+        };
+        const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+        await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
+        await fs.appendFile(
+          logPath,
+          formatMirrorUpdateBlock({
+            entry_id: entryId,
+            ts: delta.event_timestamp,
+            event_type: 'note',
+            note: delta.note_text,
+          }),
+          'utf8'
+        );
+        writtenRecords += 1;
+      } else if (eventType === 'rating') {
+        const delta = {
+          schema_version: SCHEMA_VERSION,
+          entry_id: entryId,
+          event_type: 'rating',
+          event_timestamp: payload.eventTimestamp || fullEntry?.event_timestamp || null,
+          ...(payload.rating !== undefined ? { rating: normalizeRating(payload.rating) } : {}),
+          ...(payload.score !== undefined ? { score: payload.score } : {}),
+        };
+        const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+        await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
+        await fs.appendFile(
+          logPath,
+          formatMirrorUpdateBlock({
+            entry_id: entryId,
+            ts: delta.event_timestamp,
+            event_type: 'rating',
+            rating: delta.rating,
+            score: delta.score,
+          }),
+          'utf8'
+        );
+        writtenRecords += 1;
+      } else if (eventType === 'attachment' && Array.isArray(payload.screenshotPaths)) {
+        const delta = {
+          schema_version: SCHEMA_VERSION,
+          entry_id: entryId,
+          event_type: 'attachment',
+          event_timestamp: payload.eventTimestamp || fullEntry?.event_timestamp || null,
+          screenshot_paths: normalizeStringArray(payload.screenshotPaths, true),
+        };
+        const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+        await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
+        await fs.appendFile(
+          logPath,
+          formatMirrorUpdateBlock({
+            entry_id: entryId,
+            ts: delta.event_timestamp,
+            event_type: 'attachment',
+            screenshot_paths: delta.screenshot_paths,
+          }),
+          'utf8'
+        );
+        writtenRecords += 1;
+      } else if (eventType === 'session_end') {
+        const source = fullEntry || payload.entry || { entry_id: entryId };
+        const { record } = toBaseMirroredRecord(source, fallbackWsName);
+        record.event_type = 'session_end';
+        const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+        await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(record)}\n`, 'utf8');
+        await fs.appendFile(
+          logPath,
+          formatMirrorUpdateBlock({
+            entry_id: entryId,
+            ts: record.event_timestamp || record.timestamp,
+            event_type: 'session_end',
+            rating: record.rating,
+            score: record.score,
+            tags: record.tags,
+            screenshot_paths: record.screenshot_paths,
+            category: record.category,
+            summary: record.summary,
+            steps: record.steps,
+          }),
+          'utf8'
+        );
+        writtenRecords += 1;
+      }
+    },
+    lockOptions
+  );
+
+  return { written: writtenRecords > 0, count: writtenRecords, telemetryPath };
+}
+
+/**
+ * Seeds `globalStoreRoot` with any missing entries from `workspaceRoot`,
+ * deduplicating strictly by `entry_id` under `globalStoreRoot`'s write lock.
+ *
+ * @param {string} workspaceRoot
+ * @param {string} globalStoreRoot
+ * @param {{ lockOptions?: Record<string, any> }} [options]
+ */
+async function syncWorkspaceToGlobalStore(workspaceRoot, globalStoreRoot, options = {}) {
+  const { lockOptions = {} } = options || {};
+  if (!workspaceRoot || !globalStoreRoot || isSameStoreDir(workspaceRoot, globalStoreRoot)) {
+    return { syncedCount: 0, skipped: true };
+  }
+
+  const wsEntries = await readEntries(workspaceRoot);
+  if (wsEntries.length === 0) {
+    return { syncedCount: 0, totalGlobalEntries: 0 };
+  }
+
+  const wsName = path.basename(path.resolve(workspaceRoot));
+  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(globalStoreRoot);
+  await fs.mkdir(vibelogDir, { recursive: true });
+
+  let syncedCount = 0;
+  let totalGlobalEntries = 0;
+
+  await withWriteLock(
+    lockPath,
+    async () => {
+      const existingRaw = await readRawTelemetryRecords(telemetryPath);
+      const existingIds = new Set(existingRaw.map((r) => r.entry_id));
+
+      for (const entry of wsEntries) {
+        if (!entry || !entry.entry_id || existingIds.has(entry.entry_id)) {
+          continue;
+        }
+        const { record, noteDeltas } = toBaseMirroredRecord(entry, wsName);
+        const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+        await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(record)}\n`, 'utf8');
+        await fs.appendFile(logPath, formatMirrorEntryBlock(record), 'utf8');
+
+        for (const nd of noteDeltas) {
+          const ndPrefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+          await fs.appendFile(telemetryPath, `${ndPrefix}${JSON.stringify(nd)}\n`, 'utf8');
+          await fs.appendFile(
+            logPath,
+            formatMirrorUpdateBlock({
+              entry_id: record.entry_id,
+              ts: nd.event_timestamp,
+              event_type: 'note',
+              note: nd.note_text,
+            }),
+            'utf8'
+          );
+        }
+
+        existingIds.add(entry.entry_id);
+        syncedCount += 1;
+      }
+
+      const finalRaw = await readRawTelemetryRecords(telemetryPath);
+      totalGlobalEntries = replayTelemetryRecords(finalRaw).length;
+    },
+    lockOptions
+  );
+
+  return { syncedCount, totalGlobalEntries, telemetryPath };
+}
+
 module.exports = {
   SCHEMA_VERSION,
+  VALID_CATEGORIES,
   VALID_EVENT_TYPES,
   VALID_IDES,
   VALID_RATINGS,
   appendAttachmentUpdate,
   appendEntry,
+  appendNoteUpdate,
   appendRatingUpdate,
   createEmptyEntry,
   ensureTrailingNewlineBeforeAppend,
   formatMirrorEntryBlock,
   formatMirrorUpdateBlock,
+  getGlobalStoreDir,
   getTelemetryPaths,
+  isSameStoreDir,
+  mirrorTelemetryToStore,
+  mirrorWorkspaceEventToGlobalStore,
+  normalizeCategory,
   normalizeIde,
   normalizeModel,
   normalizeRating,
+  normalizeSteps,
+  normalizeSummary,
   readActiveLessonVersion,
   readEntries,
   readRawTelemetryRecords,
   replayTelemetryRecords,
+  syncWorkspaceToGlobalStore,
 };

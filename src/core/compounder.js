@@ -312,6 +312,118 @@ async function applyCompoundChanges(workspaceRoot, preview, options = {}) {
   };
 }
 
+/**
+ * Generates a plain-English lesson suggestion from a detected session pattern.
+ * Safe when `sessionCount` is 0 or omitted (never divides by zero).
+ *
+ * @param {{
+ *   type?: 'vague_prompt' | 'retry_chain' | 'error_recurring' | string,
+ *   count?: number,
+ *   sessionCount?: number,
+ *   topFile?: string | null,
+ *   topErrorCode?: string | null,
+ *   vagueThreshold?: number,
+ *   exampleEntryIds?: string[],
+ * }} [pattern]
+ * @returns {{
+ *   id: string,
+ *   patternType: string,
+ *   title: string,
+ *   body: string,
+ *   count: number,
+ *   sessionCount: number,
+ *   exampleEntryIds: string[],
+ * }}
+ */
+function suggestLessonFromPattern(pattern = {}) {
+  const p = pattern && typeof pattern === 'object' ? pattern : {};
+  const patternType = typeof p.type === 'string' && p.type.trim() ? p.type.trim() : 'general';
+  const count = typeof p.count === 'number' && Number.isFinite(p.count) ? Math.max(0, Math.round(p.count)) : 0;
+  const sessionCount =
+    typeof p.sessionCount === 'number' && Number.isFinite(p.sessionCount)
+      ? Math.max(0, Math.round(p.sessionCount))
+      : 0;
+  const exampleEntryIds = Array.isArray(p.exampleEntryIds)
+    ? p.exampleEntryIds.filter((id) => typeof id === 'string' && id.trim().length > 0).slice(0, 6)
+    : [];
+
+  const shareText = sessionCount > 0 ? ` across ${count} of ${sessionCount} sessions` : count > 0 ? ` (${count} time(s))` : '';
+  let title;
+  let body;
+
+  if (patternType === 'vague_prompt') {
+    const threshold =
+      typeof p.vagueThreshold === 'number' && Number.isFinite(p.vagueThreshold)
+        ? Math.max(1, Math.round(p.vagueThreshold))
+        : 30;
+    title = 'Specify target file and test goal in prompts';
+    body = `Include file scope and expected behavior (over ${threshold} chars); short prompts appeared${shareText || ' recently'}.`;
+  } else if (patternType === 'retry_chain') {
+    const cleanFile =
+      typeof p.topFile === 'string' && p.topFile.trim()
+        ? p.topFile.trim().replace(/\\/g, '/').slice(-48)
+        : '';
+    title = 'Include exact failing output before retrying';
+    body = cleanFile
+      ? `Repeated prompts clustered around ${cleanFile}${shareText}. Paste exact error lines before sending a follow-up.`
+      : `Similar prompts repeated quickly${shareText}. Add failing error details instead of re-sending the same prompt.`;
+  } else if (patternType === 'error_recurring') {
+    const code =
+      typeof p.topErrorCode === 'string' && p.topErrorCode.trim()
+        ? p.topErrorCode.trim().slice(0, 24)
+        : '';
+    title = code
+      ? `Check ${code} diagnostics before finishing`
+      : 'Check recurring type and lint errors early';
+    if (title.length > 60) {
+      title = 'Check recurring diagnostics before finishing';
+    }
+    body = code
+      ? `Error ${code} slowed recent tasks${shareText}. Run checks in your target file before marking work done.`
+      : `Recurring errors appeared${shareText}. Fix open editor diagnostics before closing your coding session.`;
+  } else {
+    title = 'Review session scope and checks before ending';
+    body = `Check changed files and editor errors before finishing${shareText || ' a session'}.`;
+  }
+
+  // Enforce strict length caps cleanly
+  const safeTitle = title.slice(0, 60).trim();
+  const safeBody = body.length <= 200 ? body : `${body.slice(0, 197).trimEnd()}...`;
+
+  return {
+    id: `lesson-suggestion-${patternType}`,
+    patternType,
+    title: safeTitle,
+    body: safeBody,
+    count,
+    sessionCount,
+    exampleEntryIds,
+  };
+}
+
+/**
+ * Formats a suggested lesson into plain text (zero Markdown `#` headers)
+ * for confirmation dialogs and QuickPick previews.
+ *
+ * @param {{ title?: string, body?: string, patternType?: string, exampleEntryIds?: string[] }} lessonSuggestion
+ * @returns {string}
+ */
+function formatLessonForApproval(lessonSuggestion = {}) {
+  const s = lessonSuggestion && typeof lessonSuggestion === 'object' ? lessonSuggestion : {};
+  const title = String(s.title || 'Add clear workflow rule').replace(/#/g, '').trim();
+  const body = String(s.body || '').replace(/#/g, '').trim();
+  const cited =
+    Array.isArray(s.exampleEntryIds) && s.exampleEntryIds.length > 0
+      ? s.exampleEntryIds.join(', ')
+      : 'recent sessions';
+
+  return [
+    `Suggested Rule: ${title}`,
+    `Why: ${body}`,
+    `Based on: ${cited}`,
+  ].join('\n');
+}
+
 module.exports = {
   LESSON_VERSION_HEADER_RE,
   MANAGED_END,
@@ -321,7 +433,9 @@ module.exports = {
   buildLessonsMarkdown,
   buildManagedAgentsBlock,
   createLineDiff,
+  formatLessonForApproval,
   previewCompoundChanges,
   readActiveLessonVersion,
   spliceManagedAgentsBlock,
+  suggestLessonFromPattern,
 };

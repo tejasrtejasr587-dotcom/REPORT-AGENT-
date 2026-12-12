@@ -1,6 +1,12 @@
-.git/**
-.gitignore
-.vibelog/**
 test/**
 docs/**
+.vibelog/**
+.github/**
+.vscode/**
+scripts/**
+node_modules/**
 *.vsix
+.gitignore
+AGENTS.md
+.DS_Store
+Thumbs.db

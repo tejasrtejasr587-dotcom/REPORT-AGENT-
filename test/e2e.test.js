@@ -83,7 +83,8 @@ test('end-to-end pipeline: seed -> telemetry -> replay -> analyze -> charts -> e
         'full-report': validPng,
       },
     });
-    assert.equal(bundle.writtenFiles.length, 16);
+    assert.equal(bundle.writtenFiles.length, 17);
+    assert.ok(bundle.writtenFiles.includes('summary.txt'));
     const csvText = await fs.readFile(path.join(bundle.bundleDir, 'telemetry.csv'), 'utf8');
     assert.ok(csvText.includes('seed-01'));
 
