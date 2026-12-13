@@ -1,6 +1,8 @@
 test/**
 docs/**
 .vibelog/**
+vibelog-data/**
+VIBELOG.html
 .github/**
 .vscode/**
 scripts/**

@@ -8,11 +8,14 @@ const path = require('node:path');
 const vscode = require('vscode');
 const analyzer = require('../core/analyzer');
 const { saveAutopilotProfile } = require('../core/autopilot');
+const { buildBehaviorAgentsRules, learnUserBehaviors } = require('../core/behaviorLearner');
+const { importChatTranscript, organizeChatSessions } = require('../core/chatOrganizer');
 const coach = require('../core/coach');
 const compounder = require('../core/compounder');
 const configMod = require('../core/config');
 const { ERROR_CODES, getErrorMessage } = require('../core/errorMessages');
 const exportMod = require('../core/export');
+const { analyzeProjectGaps } = require('../core/gapAnalyzer');
 const { buildKnowledgeGraph } = require('../core/graphBuilder');
 const { syncMasterHub } = require('../core/masterHub');
 const { assertPathInsideDir } = require('../core/media');
@@ -20,6 +23,7 @@ const { migrateLegacyLog } = require('../core/migration');
 const { appendToNotepadMirror, ensureNotepadFile, validateNotepadPath } = require('../core/notepadMirror');
 const { fetchOpenVsxMetadata, loadPluginCache } = require('../core/onlineService');
 const { buildPluginIntelligenceReport } = require('../core/pluginAnalyzer');
+const { buildCopyPasteReport, exportPresentationPptx } = require('../core/presentationExport');
 const { scanCompletedProject } = require('../core/projectScanner');
 const { createRedactor, scanTextForSecrets } = require('../core/redactor');
 const { buildSearchIndex } = require('../core/searchEngine');
@@ -41,7 +45,13 @@ const { SECRET_ONLINE_API_KEY, createDashboardController } = require('./webviewP
 
 const { analyzeEntries } = analyzer;
 const { SUPPORTED_QUESTIONS, askCoach } = coach;
-const { applyCompoundChanges, formatLessonForApproval, previewCompoundChanges, suggestLessonFromPattern } = compounder;
+const {
+  applyCompoundChanges,
+  formatLessonForApproval,
+  previewBehaviorAgentsSync,
+  previewCompoundChanges,
+  suggestLessonFromPattern,
+} = compounder;
 const { DEFAULT_CONFIG, resolveConfig } = configMod;
 const { exportReportBundle } = exportMod;
 const {
@@ -303,6 +313,25 @@ function activate(context, options = {}) {
     return '';
   }
 
+  function computeMistakeLabReports({ entries = [], projectXray = null, graph = null } = {}) {
+    const cfg = currentResolved.config;
+    const organizedChats = organizeChatSessions(entries, { config: cfg });
+    const gapReport = analyzeProjectGaps({
+      entries,
+      projectXray,
+      graph,
+      config: cfg,
+    });
+    const behaviorProfile = learnUserBehaviors({
+      entries,
+      organizedChats,
+      gapReport,
+      graph,
+      config: cfg,
+    });
+    return { organizedChats, gapReport, behaviorProfile };
+  }
+
   async function collectWorkspaceHubState({
     workspaceRoot = getPrimaryWorkspaceRoot(),
     entries: passedEntries = null,
@@ -348,12 +377,21 @@ function activate(context, options = {}) {
       clock,
     });
 
+    const { organizedChats, gapReport, behaviorProfile } = computeMistakeLabReports({
+      entries,
+      projectXray,
+      graph,
+    });
+
     const searchIndex = buildSearchIndex({
       projectXray,
       graph,
       entries,
       pluginReport,
       lessonsText,
+      organizedChats,
+      gapReport,
+      behaviorProfile,
     });
 
     const hubState = {
@@ -361,6 +399,9 @@ function activate(context, options = {}) {
       graph,
       searchIndex,
       pluginReport,
+      organizedChats,
+      gapReport,
+      behaviorProfile,
       coachHistory: null,
     };
 
@@ -388,6 +429,9 @@ function activate(context, options = {}) {
           analysis,
           entries,
           pluginReport,
+          organizedChats,
+          gapReport,
+          behaviorProfile,
           onlineStatus: {
             enabled: currentResolved.config.online?.enabled === true,
             allowPluginLookup: currentResolved.config.online?.allowPluginLookup === true,
@@ -703,6 +747,7 @@ function activate(context, options = {}) {
       autopilotRunner
         ? { profile: autopilotRunner.getProfile(), status: autopilotRunner.getStatus() }
         : null,
+    onSyncBehaviorAgents: (wsRoot) => runSyncBehaviorToAgents(wsRoot),
     redactor,
     fetchFn: options.fetchFn || null,
   });
@@ -1434,6 +1479,223 @@ function activate(context, options = {}) {
     await dashboardController.openDashboard({ initialTab: 'overview' });
   }
 
+  async function runSyncBehaviorToAgents(workspaceRootOverride = null) {
+    if (vscode.workspace.isTrusted !== true) {
+      vscode.window.showWarningMessage(
+        'VibeLog cannot sync behavior rules to AGENTS.md in an untrusted workspace.'
+      );
+      return { applied: false, message: 'Workspace is untrusted.' };
+    }
+    const workspaceRoot =
+      typeof workspaceRootOverride === 'string' && workspaceRootOverride
+        ? workspaceRootOverride
+        : getPrimaryWorkspaceRoot();
+    if (!workspaceRoot) {
+      vscode.window.showWarningMessage('VibeLog: Open a folder workspace first.');
+      return { applied: false, message: 'No workspace open.' };
+    }
+    refreshConfig(false);
+    const entries = await readEntries(workspaceRoot).catch(() => []);
+    const { behaviorProfile } = computeMistakeLabReports({ entries });
+    const behaviorRules = buildBehaviorAgentsRules(behaviorProfile);
+
+    const preview = await previewBehaviorAgentsSync(
+      workspaceRoot,
+      behaviorRules,
+      entries,
+      currentResolved.config
+    );
+    outputChannel.appendLine(`[behavior-sync] Proposed lesson_version: ${preview.lessonVersion}`);
+    outputChannel.appendLine(preview.agentsDiff || '(no diff)');
+    outputChannel.show?.(true);
+
+    const choice = await vscode.window.showInformationMessage(
+      'Update the managed VIBELOG block in AGENTS.md with your learned behavior rules? Review diff in VibeLog output first.',
+      { modal: true },
+      'Approve & Apply'
+    );
+    if (choice !== 'Approve & Apply') {
+      return { applied: false, message: 'Cancelled AGENTS.md behavior sync.' };
+    }
+    const applied = await applyCompoundChanges(workspaceRoot, preview, {
+      approved: true,
+      isTrusted: vscode.workspace.isTrusted,
+    });
+    vscode.window.showInformationMessage(
+      `VibeLog synced ${preview.rules?.length || 0} behavior rule(s) into AGENTS.md (${applied.lessonVersion}).`
+    );
+    return {
+      applied: true,
+      lessonVersion: applied.lessonVersion,
+      agentsPath: applied.agentsPath,
+      message: `Synced ${preview.rules?.length || 0} behavior rule(s) to AGENTS.md.`,
+    };
+  }
+
+  async function runImportChatHistory(arg = null) {
+    refreshConfig(false);
+    if (vscode.workspace.isTrusted !== true) {
+      vscode.window.showWarningMessage(
+        'VibeLog cannot import chat transcripts in an untrusted workspace.'
+      );
+      return null;
+    }
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    if (!workspaceRoot) {
+      vscode.window.showWarningMessage('VibeLog: Open a folder workspace first.');
+      return null;
+    }
+    let importArgs = null;
+    if (arg && typeof arg === 'object' && (arg.rawText || arg.filePath)) {
+      importArgs = {
+        rawText: arg.rawText || null,
+        filePath: arg.filePath || null,
+        format: arg.format || 'auto',
+        chatTitle: arg.chatTitle || null,
+      };
+    } else if (typeof vscode.window?.showOpenDialog === 'function') {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectMany: false,
+        openLabel: 'Import Chat Transcript',
+        filters: { 'Chat Transcripts': ['md', 'json', 'jsonl', 'txt'] },
+      });
+      const filePath = picked && picked[0] && picked[0].fsPath ? picked[0].fsPath : null;
+      if (!filePath) return null;
+      importArgs = { filePath, format: 'auto' };
+    } else {
+      vscode.window.showWarningMessage('VibeLog: File picker API unavailable.');
+      return null;
+    }
+
+    const res = await importChatTranscript({
+      ...importArgs,
+      workspaceRoot,
+      redactor,
+      clock,
+    });
+    await dashboardController.refreshIfOpen({ invalidateHubCache: true }).catch(() => {});
+    await refreshAfterTelemetryChange().catch(() => {});
+    vscode.window.showInformationMessage(
+      `VibeLog imported ${res.importedCount} turn(s) (${res.skippedDuplicatesCount} duplicate(s) skipped).`
+    );
+    await dashboardController.openDashboard({ initialTab: 'mistakes' });
+    return res;
+  }
+
+  async function runCopyReport(arg = null) {
+    refreshConfig(false);
+    const liveTrusted = vscode.workspace.isTrusted === true;
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    const globalDir = getActiveGlobalStoreDir();
+    let entries = [];
+    if (workspaceRoot) {
+      entries = await readEntries(workspaceRoot).catch(() => []);
+    }
+    if (entries.length === 0 && globalDir) {
+      entries = await readEntries(globalDir).catch(() => []);
+    }
+    const hub =
+      liveTrusted && workspaceRoot
+        ? await collectWorkspaceHubState({ workspaceRoot, entries, syncHub: false }).catch(() => null)
+        : null;
+    const analysis = analyzeEntries(entries, currentResolved.config);
+    const computed = computeMistakeLabReports({
+      entries,
+      projectXray: hub?.projectXray || null,
+      graph: hub?.graph || null,
+    });
+    const organizedChats = hub?.organizedChats || computed.organizedChats;
+    const gapReport = hub?.gapReport || computed.gapReport;
+    const behaviorProfile = hub?.behaviorProfile || computed.behaviorProfile;
+
+    const reports = await buildCopyPasteReport({
+      entries,
+      analysis,
+      projectXray: hub?.projectXray || null,
+      graph: hub?.graph || null,
+      pluginReport: hub?.pluginReport || null,
+      organizedChats,
+      gapReport,
+      behaviorProfile,
+      config: currentResolved.config,
+      redactor,
+    });
+
+    let fmt =
+      typeof arg === 'string' &&
+      ['markdown', 'pptOutline', 'plainText', 'htmlFragment'].includes(arg)
+        ? arg
+        : null;
+    if (!fmt) {
+      const picked = await vscode.window.showQuickPick(
+        [
+          { label: 'Full Report (Markdown)', format: 'markdown' },
+          { label: '8-Slide PPT Outline', format: 'pptOutline' },
+          { label: 'Plain / Slack Summary', format: 'plainText' },
+          { label: 'HTML Fragment', format: 'htmlFragment' },
+        ],
+        { placeHolder: 'Select redacted report format to copy' }
+      );
+      if (!picked) return null;
+      fmt = picked.format || 'markdown';
+    }
+    const text = reports[fmt] || reports.markdown;
+    if (typeof vscode.env?.clipboard?.writeText === 'function') {
+      await vscode.env.clipboard.writeText(text);
+    }
+    vscode.window.showInformationMessage(`VibeLog: Copied ${fmt} report to clipboard.`);
+    return { format: fmt, text };
+  }
+
+  async function runExportPptx(arg = null) {
+    refreshConfig(false);
+    if (vscode.workspace.isTrusted !== true) {
+      vscode.window.showWarningMessage(
+        'VibeLog cannot export PowerPoint (.pptx) decks in an untrusted workspace.'
+      );
+      return null;
+    }
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    if (!workspaceRoot) {
+      vscode.window.showWarningMessage('VibeLog: Open a folder workspace first.');
+      return null;
+    }
+    const entries = await readEntries(workspaceRoot).catch(() => []);
+    const hub = await collectWorkspaceHubState({ workspaceRoot, entries, syncHub: false }).catch(
+      () => null
+    );
+    const analysis = analyzeEntries(entries, currentResolved.config);
+    const computed = computeMistakeLabReports({
+      entries,
+      projectXray: hub?.projectXray || null,
+      graph: hub?.graph || null,
+    });
+    const organizedChats = hub?.organizedChats || computed.organizedChats;
+    const gapReport = hub?.gapReport || computed.gapReport;
+    const behaviorProfile = hub?.behaviorProfile || computed.behaviorProfile;
+
+    const res = await exportPresentationPptx({
+      workspaceRoot,
+      outputPath: arg && typeof arg.outputPath === 'string' ? arg.outputPath : null,
+      isTrusted: true,
+      entries,
+      analysis,
+      projectXray: hub?.projectXray || null,
+      graph: hub?.graph || null,
+      pluginReport: hub?.pluginReport || null,
+      organizedChats,
+      gapReport,
+      behaviorProfile,
+      config: currentResolved.config,
+      redactor,
+      clock,
+    });
+    vscode.window.showInformationMessage(
+      `VibeLog: Exported ${res.slideCount}-slide PowerPoint deck to ${res.outputPath}`
+    );
+    return res;
+  }
+
   async function runToggleAutopilot() {
     refreshConfig(false);
     if (vscode.workspace.isTrusted !== true) {
@@ -1548,6 +1810,12 @@ function activate(context, options = {}) {
     vscode.commands.registerCommand('vibelog.start', runStartCommand),
     vscode.commands.registerCommand('vibelog.toggleAutopilot', runToggleAutopilot),
     vscode.commands.registerCommand('vibelog.revokeMainFolderPermission', runManageMainFolderPermission),
+    vscode.commands.registerCommand('vibelog.openMistakeLab', () =>
+      dashboardController.openDashboard({ initialTab: 'mistakes' })
+    ),
+    vscode.commands.registerCommand('vibelog.importChatHistory', runImportChatHistory),
+    vscode.commands.registerCommand('vibelog.copyReport', runCopyReport),
+    vscode.commands.registerCommand('vibelog.exportPptx', runExportPptx),
     vscode.commands.registerCommand('vibelog.startSession', runStartSession),
     vscode.commands.registerCommand('vibelog.endSession', runEndSession),
     vscode.commands.registerCommand('vibelog.analyzeWorkspace', runAnalyzeWorkspace),

@@ -84,6 +84,9 @@ function answerOfflineChat({
   graph = null,
   searchIndex = null,
   pluginReport = null,
+  organizedChats = null,
+  gapReport = null,
+  behaviorProfile = null,
 } = {}) {
   const q = typeof question === 'string' ? question.trim() : '';
   if (!q) {
@@ -233,7 +236,79 @@ function answerOfflineChat({
     });
   }
 
-  // 4. Plugin Intelligence Q&A
+  // 4. Organized Multi-Chat Threads, Mistake Pinpoints & Behavior Learner
+  if (
+    /\b(?:mistake|wrong|given|expected|got|root\s+cause|pinpoint|context\s+drop|gap)\b/i.test(lower) &&
+    gapReport
+  ) {
+    const gaps = Array.isArray(gapReport.gaps) ? gapReport.gaps : [];
+    const lines =
+      gaps.length > 0
+        ? gaps.slice(0, 5).map(
+            (g) =>
+              `- **${g.rootCauseCategory}** (\`${g.file || 'workspace'}\`): **Expected:** ${g.expected} | **Root Cause:** ${g.rootCause} | **Fix:** ${g.fixRecipe}`
+          )
+        : ['No mistakes or active diagnostics detected yet.'];
+    return finalizeReply({
+      intent: 'mistakes',
+      replyMarkdown: [
+        `### Mistake Lab Pinpoints (${gapReport.totalGaps} issue(s), ${gapReport.criticalCount} high severity)`,
+        '',
+        ...lines,
+      ].join('\n'),
+      citations: gaps.slice(0, 5).map((g) => g.entryId || g.file).filter(Boolean),
+      relatedNodeIds: gaps.slice(0, 5).map((g) => g.nodeId).filter(Boolean),
+    });
+  }
+
+  if (
+    /\b(?:organize|threads?|chat\s+history|multi[-\s]?chat|conversations?)\b/i.test(lower) &&
+    organizedChats
+  ) {
+    const threads = Array.isArray(organizedChats.threads) ? organizedChats.threads : [];
+    const lines =
+      threads.length > 0
+        ? threads.slice(0, 6).map(
+            (t) =>
+              `- **[${t.status.toUpperCase()}] ${t.title}** (\`${t.threadId}\`, ${t.entryCount} turns, score ${t.meanScore ?? 'n/a'})`
+          )
+        : ['No organized threads yet. Log or import chats to cluster threads.'];
+    return finalizeReply({
+      intent: 'chat_organizer',
+      replyMarkdown: [
+        `### Organized Multi-Chat Threads (${organizedChats.totalThreads} total: ${organizedChats.resolvedCount} resolved, ${organizedChats.stuckCount} stuck)`,
+        '',
+        ...lines,
+      ].join('\n'),
+      citations: threads.slice(0, 5).flatMap((t) => t.entryIds || []).slice(0, 8),
+      relatedNodeIds: threads
+        .slice(0, 5)
+        .flatMap((t) => (t.filesTouched || []).slice(0, 1).map((f) => `file:${f}`)),
+    });
+  }
+
+  if (
+    /\b(?:habit|habits|behavior|behaviour|sweet\s+spot|better\s+prompts?|how\s+do\s+i\s+work)\b/i.test(lower) &&
+    behaviorProfile
+  ) {
+    const sweet = behaviorProfile.promptSweetSpot || {};
+    const recs = (behaviorProfile.recommendations || []).slice(0, 5).map((r) => `- ${r}`);
+    return finalizeReply({
+      intent: 'behavior',
+      replyMarkdown: [
+        `### AI User Behavior Profile (${behaviorProfile.sampleCount || 0} sessions analyzed)`,
+        '',
+        `- **Prompt Sweet Spot:** ${sweet.optimalMinChars || 120}–${sweet.optimalMaxChars || 400} chars (avg score: ${sweet.avgScoreInSweetSpot ?? 'n/a'})`,
+        '',
+        ...recs,
+      ].join('\n'),
+      citations: (behaviorProfile.frictionHabits || [])
+        .flatMap((h) => h.evidenceEntryIds || [])
+        .slice(0, 8),
+    });
+  }
+
+  // 5. Plugin Intelligence Q&A
   if (/\b(?:plugin|plugins|extension|extensions|linter|linters)\b/i.test(lower) && pluginReport) {
     const sum = pluginReport.summary || {};
     const helpers = (pluginReport.plugins || [])

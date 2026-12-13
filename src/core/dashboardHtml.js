@@ -9,6 +9,7 @@ const {
   pickAccessibleInk,
   resolveTheme,
 } = require('./themes');
+const { renderMistakeLabTabHtml } = require('./ui/mistakeLabTab');
 
 const ISSUE_KEYWORD_RE =
   /\b(fix|fixed|fixing|bug|bugs|error|errors|crash|crashed|fail|failed|broken|issue|issues|debug|patch|patched|regress\w*)\b/i;
@@ -53,6 +54,10 @@ function escapeHtml(value) {
 
 function stripRawUrlSchemes(value) {
   return String(value ?? '').replace(/https?:\/\//gi, '');
+}
+
+function cleanHtml(value) {
+  return escapeHtml(stripRawUrlSchemes(value));
 }
 
 function sanitizePayloadStrings(value) {
@@ -157,10 +162,10 @@ function renderStepsOrFallbackHtml(entry, includeOutputWhenStepsPresent = false)
     typeof entry.output === 'string' && entry.output.trim() ? entry.output.trim() : '';
 
   if (steps.length > 0) {
-    const itemsHtml = steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('');
+    const itemsHtml = steps.map((step) => `<li>${cleanHtml(step)}</li>`).join('');
     const outputBlock =
       includeOutputWhenStepsPresent && fullOutput
-        ? `<div class="step-section"><div class="detail-heading">Output</div><pre class="prompt-full">${escapeHtml(fullOutput)}</pre></div>`
+        ? `<div class="step-section"><div class="detail-heading">Output</div><pre class="prompt-full">${cleanHtml(fullOutput)}</pre></div>`
         : '';
     return `<div class="step-section"><div class="detail-heading">Steps Taken</div><ol class="steps-list">${itemsHtml}</ol></div>${outputBlock}`;
   }
@@ -168,14 +173,14 @@ function renderStepsOrFallbackHtml(entry, includeOutputWhenStepsPresent = false)
   const fallbackParts = [];
   if (fullOutput) {
     fallbackParts.push(
-      `<div class="step-section"><div class="detail-heading">Output</div><pre class="prompt-full">${escapeHtml(fullOutput)}</pre></div>`
+      `<div class="step-section"><div class="detail-heading">Output</div><pre class="prompt-full">${cleanHtml(fullOutput)}</pre></div>`
     );
   }
   if (notes.length > 0) {
     const noteItems = notes
       .map(
         (n) =>
-          `<li>${n.ts ? `<span class="muted">${escapeHtml(n.ts)} — </span>` : ''}${escapeHtml(n.text)}</li>`
+          `<li>${n.ts ? `<span class="muted">${cleanHtml(n.ts)} — </span>` : ''}${cleanHtml(n.text)}</li>`
       )
       .join('');
     fallbackParts.push(
@@ -214,33 +219,33 @@ function renderEntryRowsHtml(entries, mediaUriMap = {}) {
 
       const summaryHtml =
         typeof e.summary === 'string' && e.summary.trim()
-          ? `<div class="step-section"><div class="detail-heading">Summary</div><div>${escapeHtml(e.summary.trim())}</div></div>`
+          ? `<div class="step-section"><div class="detail-heading">Summary</div><div>${cleanHtml(e.summary.trim())}</div></div>`
           : '';
       const steps = Array.isArray(e.steps)
         ? e.steps.filter((s) => typeof s === 'string' && s.trim())
         : [];
       const stepsHtml =
         steps.length > 0
-          ? `<div class="step-section"><div class="detail-heading">Steps Taken</div><ol class="steps-list">${steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol></div>`
+          ? `<div class="step-section"><div class="detail-heading">Steps Taken</div><ol class="steps-list">${steps.map((s) => `<li>${cleanHtml(s)}</li>`).join('')}</ol></div>`
           : '';
       const outputHtml =
         typeof e.output === 'string' && e.output.trim()
-          ? `<div class="step-section"><div class="detail-heading">Output</div><pre class="prompt-full">${escapeHtml(e.output.trim())}</pre></div>`
+          ? `<div class="step-section"><div class="detail-heading">Output</div><pre class="prompt-full">${cleanHtml(e.output.trim())}</pre></div>`
           : '';
 
       return `<tr>
-        <td><code>${escapeHtml(e.entry_id)}</code></td>
-        <td>${escapeHtml(e.timestamp)}</td>
-        <td>${escapeHtml(e.ide ?? 'Unknown')}</td>
-        <td>${escapeHtml(e.rating ?? 'unrated')} (${escapeHtml(e.score ?? 'n/a')})</td>
-        <td>${escapeHtml(flags.join(', ') || 'none')}</td>
-        <td>${escapeHtml(codes || (e.tags || []).join(', ') || '—')}</td>
+        <td><code>${cleanHtml(e.entry_id)}</code></td>
+        <td>${cleanHtml(e.timestamp)}</td>
+        <td>${cleanHtml(e.ide ?? 'Unknown')}</td>
+        <td>${cleanHtml(e.rating ?? 'unrated')} (${cleanHtml(e.score ?? 'n/a')})</td>
+        <td>${cleanHtml(flags.join(', ') || 'none')}</td>
+        <td>${cleanHtml(codes || (e.tags || []).join(', ') || '—')}</td>
         <td>
           <details class="prompt-details">
-            <summary class="prompt-cell">${escapeHtml(promptPreview || '(no prompt)')}${isTruncated ? '...' : ''}</summary>
+            <summary class="prompt-cell">${cleanHtml(promptPreview || '(no prompt)')}${isTruncated ? '...' : ''}</summary>
             <div class="prompt-expanded">
               <div class="detail-heading">Full Prompt</div>
-              <pre class="prompt-full">${escapeHtml(fullPrompt || '(no prompt)')}</pre>
+              <pre class="prompt-full">${cleanHtml(fullPrompt || '(no prompt)')}</pre>
               ${summaryHtml}
               ${stepsHtml}
               ${outputHtml}
@@ -274,7 +279,7 @@ function renderDetailedStepsSectionHtml(entries) {
 
       const summaryDetailHtml =
         typeof e.summary === 'string' && e.summary.trim()
-          ? `<div class="step-section"><div class="detail-heading">Summary</div><div>${escapeHtml(e.summary.trim())}</div></div>`
+          ? `<div class="step-section"><div class="detail-heading">Summary</div><div>${cleanHtml(e.summary.trim())}</div></div>`
           : '';
 
       const files = Array.isArray(e.git?.files_touched)
@@ -282,7 +287,7 @@ function renderDetailedStepsSectionHtml(entries) {
         : [];
       const filesHtml =
         files.length > 0
-          ? files.map((f) => `<span class="chip">${escapeHtml(f)}</span>`).join(' ')
+          ? files.map((f) => `<span class="chip">${cleanHtml(f)}</span>`).join(' ')
           : '<span class="muted">None recorded</span>';
 
       const fixed = Math.max(0, Number(e.diagnostics?.errors_fixed) || 0);
@@ -291,18 +296,18 @@ function renderDetailedStepsSectionHtml(entries) {
         ? e.diagnostics.error_codes_added.filter(Boolean)
         : [];
       const codesHtml =
-        codes.length > 0 ? ` (${codes.map((c) => escapeHtml(c)).join(', ')})` : '';
+        codes.length > 0 ? ` (${codes.map((c) => cleanHtml(c)).join(', ')})` : '';
 
       return `<details class="step-card" data-filter-group="${escapeHtml(cat.filterGroup)}">
         <summary class="step-summary">
           <div class="step-meta">
             <span class="badge badge-${escapeHtml(cat.filterGroup)}">${escapeHtml(cat.label)}</span>
-            ${e.workspace_name ? `<span class="chip">${escapeHtml(e.workspace_name)}</span>` : ''}
-            <span class="chip">${escapeHtml(e.rating ?? 'unrated')} (${escapeHtml(e.score ?? 'n/a')})</span>
-            <span class="muted">${escapeHtml(e.timestamp || e.updated_at || 'unknown time')}</span>
-            <span class="muted">&bull; ${escapeHtml(e.ide ?? 'Unknown')}</span>
+            ${e.workspace_name ? `<span class="chip">${cleanHtml(e.workspace_name)}</span>` : ''}
+            <span class="chip">${cleanHtml(e.rating ?? 'unrated')} (${cleanHtml(e.score ?? 'n/a')})</span>
+            <span class="muted">${cleanHtml(e.timestamp || e.updated_at || 'unknown time')}</span>
+            <span class="muted">&bull; ${cleanHtml(e.ide ?? 'Unknown')}</span>
           </div>
-          <div class="step-headline">${escapeHtml(summaryLine)}</div>
+          <div class="step-headline">${cleanHtml(summaryLine)}</div>
         </summary>
         <div class="step-body">
           ${summaryDetailHtml}
@@ -313,7 +318,7 @@ function renderDetailedStepsSectionHtml(entries) {
           </div>
           <div class="step-section">
             <div class="detail-heading">Full Prompt</div>
-            <pre class="prompt-full">${escapeHtml(rawPrompt)}</pre>
+            <pre class="prompt-full">${cleanHtml(rawPrompt)}</pre>
           </div>
         </div>
       </details>`;
@@ -768,6 +773,9 @@ function renderSetupStudioTabHtml({
   isTrusted = false,
   autopilotProfile = null,
   autopilotStatus = null,
+  organizedChats = null,
+  gapReport = null,
+  behaviorProfile = null,
 }) {
   const cfg = config || DEFAULT_CONFIG;
   const ui = { ...DEFAULT_CONFIG.ui, ...(cfg.ui || {}) };
@@ -1266,6 +1274,15 @@ function renderSharedStyles(theme) {
     .chat-bubble.user { background: var(--vl-primary); color: var(--vl-primary-ink); align-self: flex-end; max-width: 88%; }
     .chat-bubble.assistant { background: var(--vl-card); color: var(--vl-text); border: 1px solid var(--vl-border); align-self: flex-start; width: 100%; }
     .chat-bubble-meta { font-size: 10px; opacity: 0.8; margin-bottom: 4px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+    .thread-card { border: 1px solid var(--vl-border); border-radius: var(--vl-radius); padding: 10px 12px; background: var(--vl-bg); display: flex; flex-direction: column; gap: 6px; }
+    .mistake-card { border-left: 4px solid var(--vl-negative); }
+    .gap-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin-top: 8px; }
+    .gap-col { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--vl-border); background: var(--vl-bg); display: flex; flex-direction: column; gap: 6px; }
+    .gap-body { font-size: 12px; white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
+    .gap-pinpoint { margin-top: 10px; padding: 8px 10px; border-radius: 6px; border: 1px dashed var(--vl-border); background: var(--vl-bg); font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
+    .expected-edit-box { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .import-textarea { width: 100%; resize: vertical; font-size: 12px; }
+    .habit-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--vl-border); border-radius: 6px; background: var(--vl-bg); font-size: 12px; }
     .modal-backdrop {
       display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55);
       align-items: center; justify-content: center; z-index: 100; padding: 20px;
@@ -2270,6 +2287,161 @@ function buildClientScriptBody() {
         } else if (msg.type === 'autopilotToggled') {
           const badge = document.getElementById('studio-autopilot-status-badge');
           if (badge) badge.textContent = msg.label || (msg.paused ? 'Paused' : 'Live Autopilot Active');
+        } else if (msg.type === 'copyReportResult') {
+          const st = document.getElementById('mistake-export-status');
+          if (st) st.textContent = msg.ok ? 'Copied ' + (msg.formatLabel || 'report') + ' to clipboard.' : (msg.error || 'Could not copy report.');
+        } else if (msg.type === 'importChatResult') {
+          const st = document.getElementById('import-chat-status');
+          if (st) {
+            st.textContent = msg.ok
+              ? 'Imported ' + (msg.importedCount || 0) + ' turn(s) (' + (msg.skippedDuplicatesCount || 0) + ' duplicates skipped).'
+              : (msg.error || 'Import failed.');
+          }
+        } else if (msg.type === 'expectedOutcomeSaved') {
+          const disp = document.querySelector('[data-expected-display="' + msg.entryId + '"]');
+          if (disp && msg.ok) disp.textContent = msg.expectedOutcome || '';
+          const ed = document.querySelector('[data-expected-editor="' + msg.entryId + '"]');
+          if (ed && msg.ok) ed.classList.add('hidden');
+        } else if (msg.type === 'pptxExportResult') {
+          const st = document.getElementById('mistake-export-status');
+          if (st) st.textContent = msg.ok ? 'Exported .pptx presentation: ' + (msg.outputPath || '') : (msg.error || 'PPTX export failed.');
+        } else if (msg.type === 'behaviorSyncResult') {
+          const st = document.getElementById('behavior-sync-status');
+          if (st) st.textContent = msg.message || '';
+        }
+      });
+
+      // Mistake Lab, Organizer & 1-Click Report handlers
+      for (const tFilterBtn of document.querySelectorAll('.thread-filter-btn')) {
+        tFilterBtn.addEventListener('click', () => {
+          const st = tFilterBtn.getAttribute('data-thread-status') || 'all';
+          for (const b of document.querySelectorAll('.thread-filter-btn')) {
+            b.classList.toggle('active', b.getAttribute('data-thread-status') === st);
+          }
+          for (const card of document.querySelectorAll('.thread-card')) {
+            const cardSt = card.getAttribute('data-thread-status') || '';
+            card.classList.toggle('hidden', st !== 'all' && cardSt !== st);
+          }
+        });
+      }
+
+      document.getElementById('btn-toggle-import-drawer')?.addEventListener('click', () => {
+        document.getElementById('import-chat-body')?.classList.toggle('hidden');
+      });
+
+      document.getElementById('btn-import-chat-submit')?.addEventListener('click', () => {
+        if (!vscode) return;
+        const rawText = document.getElementById('import-chat-text')?.value || '';
+        const format = document.getElementById('import-chat-format')?.value || 'auto';
+        const chatTitle = document.getElementById('import-chat-title')?.value || '';
+        const st = document.getElementById('import-chat-status');
+        if (!rawText.trim()) {
+          if (st) st.textContent = 'Paste a chat transcript first.';
+          return;
+        }
+        if (st) st.textContent = 'Redacting & importing turns...';
+        vscode.postMessage({ type: 'importChatTranscript', rawText, format, chatTitle });
+      });
+
+      document.getElementById('btn-import-chat-file')?.addEventListener('click', () => {
+        if (vscode) vscode.postMessage({ type: 'pickImportChatFile' });
+      });
+
+      document.getElementById('btn-export-pptx')?.addEventListener('click', () => {
+        if (!vscode) return;
+        const st = document.getElementById('mistake-export-status');
+        if (st) st.textContent = 'Generating native OOXML .pptx slide deck...';
+        vscode.postMessage({ type: 'exportPptx' });
+      });
+
+      document.getElementById('btn-sync-behavior-agents')?.addEventListener('click', () => {
+        if (!vscode) return;
+        const st = document.getElementById('behavior-sync-status');
+        if (st) st.textContent = 'Preparing AGENTS.md diff preview...';
+        vscode.postMessage({ type: 'syncBehaviorAgents' });
+      });
+
+      async function copyTextLocallyOrViaHost(text) {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(text);
+            return true;
+          }
+        } catch {
+          // fallback via extension host below
+        }
+        if (vscode) {
+          vscode.postMessage({ type: 'copySummary', text });
+          return true;
+        }
+        return false;
+      }
+
+      function buildStandaloneFallbackCopy(format) {
+        const xray = hubData.xray || {};
+        const gaps = hubData.gaps?.gaps || [];
+        const threads = hubData.organized?.threads || [];
+        if (format === 'pptOutline') {
+          return [
+            '# Slide 1: ' + (xray.projectName || 'VibeLog Workspace'),
+            '- Files Scanned: ' + (xray.totalFiles || 0),
+            '# Slide 2: Organized Threads (' + threads.length + ')',
+            ...threads.slice(0, 4).map((t) => '- [' + t.status + '] ' + t.title),
+            '# Slide 3: Mistake Lab (' + gaps.length + ')',
+            ...gaps.slice(0, 4).map((g) => '- ' + g.rootCauseCategory + ': ' + g.rootCause),
+          ].join('\\n');
+        }
+        return [
+          'VibeLog Report — ' + (xray.projectName || 'Workspace'),
+          'Threads: ' + threads.length + ' | Mistakes: ' + gaps.length,
+          ...gaps.slice(0, 4).map((g) => '- [' + g.rootCauseCategory + '] ' + g.rootCause),
+        ].join('\\n');
+      }
+
+      for (const copyRepBtn of document.querySelectorAll('[data-copy-report]')) {
+        copyRepBtn.addEventListener('click', async () => {
+          const fmt = copyRepBtn.getAttribute('data-copy-report') || 'markdown';
+          const st = document.getElementById('mistake-export-status');
+          if (vscode) {
+            if (st) st.textContent = 'Preparing redacted ' + fmt + '...';
+            vscode.postMessage({ type: 'copyReportFormat', format: fmt });
+          } else {
+            const ok = await copyTextLocallyOrViaHost(buildStandaloneFallbackCopy(fmt));
+            if (st) st.textContent = ok ? 'Copied ' + fmt + ' from standalone hub.' : 'Copy unavailable.';
+          }
+        });
+      }
+
+      document.getElementById('tab-mistakes')?.addEventListener('click', async (ev) => {
+        const target = ev.target;
+        if (!(target instanceof HTMLElement)) return;
+
+        const copyPromptBtn = target.closest('.copy-corrected-prompt-btn');
+        if (copyPromptBtn) {
+          const promptText = copyPromptBtn.getAttribute('data-corrected-prompt') || '';
+          const ok = await copyTextLocallyOrViaHost(promptText);
+          const st = document.getElementById('mistake-export-status');
+          if (st) st.textContent = ok ? 'Copied corrected prompt to clipboard.' : 'Copy unavailable.';
+          return;
+        }
+
+        const editBtn = target.closest('[data-edit-expected]');
+        if (editBtn) {
+          const entryId = editBtn.getAttribute('data-edit-expected');
+          const box = document.querySelector('[data-expected-editor="' + entryId + '"]');
+          if (box) box.classList.toggle('hidden');
+          return;
+        }
+
+        const saveExpBtn = target.closest('[data-save-expected]');
+        if (saveExpBtn && vscode) {
+          const entryId = saveExpBtn.getAttribute('data-save-expected');
+          const inp = document.querySelector('[data-expected-input="' + entryId + '"]');
+          vscode.postMessage({
+            type: 'updateExpectedOutcome',
+            entryId,
+            expectedOutcome: inp ? inp.value : '',
+          });
         }
       });
 
@@ -2502,6 +2674,9 @@ function buildHtmlDocument({
   searchIndex = null,
   autopilotProfile = null,
   autopilotStatus = null,
+  organizedChats = null,
+  gapReport = null,
+  behaviorProfile = null,
 }) {
   const effectiveConfig = config || DEFAULT_CONFIG;
   const resolvedTheme = resolveTheme(themeName, {
@@ -2538,7 +2713,8 @@ function buildHtmlDocument({
     initialTab === 'plugins' ||
     initialTab === 'setup' ||
     initialTab === 'graph' ||
-    initialTab === 'chat'
+    initialTab === 'chat' ||
+    initialTab === 'mistakes'
       ? initialTab
       : 'overview';
 
@@ -2626,6 +2802,38 @@ function buildHtmlDocument({
       graph: compactGraph,
       searchDocs: compactSearchDocs,
       autopilot: autopilotStatus || null,
+      organized: organizedChats
+        ? {
+            totalThreads: organizedChats.totalThreads,
+            resolvedCount: organizedChats.resolvedCount,
+            stuckCount: organizedChats.stuckCount,
+            threads: (organizedChats.threads || []).slice(0, 15).map((t) => ({
+              threadId: t.threadId,
+              title: t.title,
+              status: t.status,
+              entryCount: t.entryCount,
+            })),
+          }
+        : null,
+      gaps: gapReport
+        ? {
+            totalGaps: gapReport.totalGaps,
+            criticalCount: gapReport.criticalCount,
+            gaps: (gapReport.gaps || []).slice(0, 15).map((g) => ({
+              gapId: g.gapId,
+              file: g.file,
+              rootCauseCategory: g.rootCauseCategory,
+              rootCause: g.rootCause,
+            })),
+          }
+        : null,
+      behavior: behaviorProfile
+        ? {
+            sampleCount: behaviorProfile.sampleCount,
+            promptSweetSpot: behaviorProfile.promptSweetSpot,
+            recommendations: (behaviorProfile.recommendations || []).slice(0, 5),
+          }
+        : null,
     })
   ).replace(/</g, '\\u003c');
 
@@ -2691,6 +2899,13 @@ function buildHtmlDocument({
     entriesCount: (analysis.entries || []).length,
   });
   const pluginTabHtml = renderPluginIntelligenceTabHtml(pluginReport, resolvedOnlineStatus);
+  const mistakeLabHtml = renderMistakeLabTabHtml({
+    organizedChats,
+    gapReport,
+    behaviorProfile,
+    isTrusted,
+    standalone,
+  });
   const setupStudioHtml = renderSetupStudioTabHtml({
     config: effectiveConfig,
     resolvedTheme,
@@ -2749,6 +2964,7 @@ function buildHtmlDocument({
       <button type="button" id="tab-btn-overview" class="tab-btn ${activeTab === 'overview' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'overview' ? 'true' : 'false'}" data-tab="overview">Overview &amp; Charts</button>
       <button type="button" id="tab-btn-graph" class="tab-btn ${activeTab === 'graph' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'graph' ? 'true' : 'false'}" data-tab="graph">Knowledge Graph</button>
       <button type="button" id="tab-btn-chat" class="tab-btn ${activeTab === 'chat' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'chat' ? 'true' : 'false'}" data-tab="chat">Search &amp; Offline Chat</button>
+      <button type="button" id="tab-btn-mistakes" class="tab-btn ${activeTab === 'mistakes' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'mistakes' ? 'true' : 'false'}" data-tab="mistakes">Mistake Lab &amp; Organizer</button>
       <button type="button" id="tab-btn-details" class="tab-btn ${activeTab === 'details' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'details' ? 'true' : 'false'}" data-tab="details">Summary &amp; Detailed Steps</button>
       <button type="button" id="tab-btn-plugins" class="tab-btn ${activeTab === 'plugins' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'plugins' ? 'true' : 'false'}" data-tab="plugins">Plugin Intelligence</button>
       <button type="button" id="tab-btn-setup" class="tab-btn ${activeTab === 'setup' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'setup' ? 'true' : 'false'}" data-tab="setup">Setup Studio</button>
@@ -2812,6 +3028,10 @@ function buildHtmlDocument({
     ${searchAndChatTabHtml}
   </div>
 
+  <div id="tab-mistakes" class="tab-panel ${activeTab === 'mistakes' ? 'active' : ''}" role="tabpanel">
+    ${mistakeLabHtml}
+  </div>
+
   <div id="tab-details" class="tab-panel ${activeTab === 'details' ? 'active' : ''}" role="tabpanel">
     <section class="card" id="plain-summary-card">
       <div class="card-head">
@@ -2821,7 +3041,7 @@ function buildHtmlDocument({
           <button type="button" id="btn-copy-summary" class="primary">Copy Summary</button>
         </div>
       </div>
-      <pre id="plain-summary-text" class="summary-pre">${escapeHtml(resolvedSummaryText)}</pre>
+      <pre id="plain-summary-text" class="summary-pre">${cleanHtml(resolvedSummaryText)}</pre>
     </section>
 
     <section class="card" id="detailed-steps-card">
@@ -2886,6 +3106,7 @@ module.exports = {
   renderDetailedStepsSectionHtml,
   renderEntryRowsHtml,
   renderKnowledgeGraphTabHtml,
+  renderMistakeLabTabHtml,
   renderPluginIntelligenceTabHtml,
   renderProjectXRayOverviewHtml,
   renderSearchAndChatTabHtml,

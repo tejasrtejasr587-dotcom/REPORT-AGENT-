@@ -93,6 +93,9 @@ function buildSearchIndex({
   entries = [],
   pluginReport = null,
   lessonsText = '',
+  organizedChats = null,
+  gapReport = null,
+  behaviorProfile = null,
 } = {}) {
   const docs = [];
 
@@ -215,6 +218,63 @@ function buildSearchIndex({
       nodeId: `plugin:${p.id}`,
       rawBody: `${p.id} ${p.displayName || ''} ${p.publisher || ''} ${p.role || ''} ${p.howItWorks || ''} ${p.howItHelps || ''} ${(p.topFileTypes || []).join(' ')}`,
       meta: { id: p.id, role: p.role, errorsCaughtOrFixed: p.errorsCaughtOrFixed || 0 },
+    });
+  }
+
+  // 7. Organized Multi-Chat Threads
+  const threads = Array.isArray(organizedChats?.threads) ? organizedChats.threads : [];
+  for (const t of threads) {
+    if (!t || !t.threadId) continue;
+    docs.push({
+      id: `doc:thread:${t.threadId}`,
+      type: 'thread',
+      title: applyBuiltInRedaction(t.title || t.threadId).text,
+      subtitle: `${t.status} · ${t.entryCount} turn(s) · score ${t.meanScore ?? 'n/a'}`,
+      filePath: Array.isArray(t.filesTouched) && t.filesTouched.length > 0 ? t.filesTouched[0] : null,
+      nodeId:
+        Array.isArray(t.filesTouched) && t.filesTouched.length > 0
+          ? `file:${t.filesTouched[0]}`
+          : null,
+      rawBody: applyBuiltInRedaction(
+        `${t.title || ''} ${(t.filesTouched || []).join(' ')} ${(t.errorCodesSeen || []).join(' ')} ${(t.summaryBullets || []).join(' ')}`
+      ).text,
+      meta: { threadId: t.threadId, status: t.status },
+    });
+  }
+
+  // 8. Given/Expected/Got Mistakes
+  const gaps = Array.isArray(gapReport?.gaps) ? gapReport.gaps : [];
+  for (const g of gaps) {
+    if (!g || !g.gapId) continue;
+    docs.push({
+      id: `doc:mistake:${g.gapId}`,
+      type: 'mistake',
+      title: `${g.rootCauseCategory} (${g.file || 'workspace'})`,
+      subtitle: applyBuiltInRedaction(`Expected: ${g.expected} | Got: ${g.rootCause}`).text.slice(0, 140),
+      filePath: g.file || null,
+      nodeId: g.nodeId || (g.file ? `file:${g.file}` : null),
+      rawBody: applyBuiltInRedaction(
+        `${g.rootCauseCategory} ${g.given || ''} ${g.expected || ''} ${g.got || ''} ${g.rootCause || ''} ${g.fixRecipe || ''}`
+      ).text,
+      meta: { gapId: g.gapId, severity: g.severity, entryId: g.entryId || null },
+    });
+  }
+
+  // 9. Behavior Habits
+  const habits = Array.isArray(behaviorProfile?.frictionHabits) ? behaviorProfile.frictionHabits : [];
+  for (const h of habits) {
+    if (!h || !h.habitId) continue;
+    docs.push({
+      id: `doc:habit:${h.habitId}`,
+      type: 'habit',
+      title: applyBuiltInRedaction(h.label || h.habitId).text,
+      subtitle: `Frequency ${h.frequency}x · impact ${h.avgScoreImpact} pts`,
+      filePath: null,
+      nodeId: null,
+      rawBody: applyBuiltInRedaction(
+        `${h.label || ''} ${h.suggestedLesson?.title || ''} ${h.suggestedLesson?.body || ''}`
+      ).text,
+      meta: { habitId: h.habitId, frequency: h.frequency },
     });
   }
 

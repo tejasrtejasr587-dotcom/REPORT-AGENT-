@@ -243,3 +243,60 @@ test('live spawned stdio MCP server round-trip redacts secrets, keeps stdout str
     await removeTempDir(ws);
   }
 });
+
+test('MCP server supports optional chat_thread_id, chat_title, and expected_outcome with fail-closed redaction', async () => {
+  const ws = await createTempWorkspace();
+  try {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const outLines = collectLines(stdout);
+
+    const server = createMcpServer({
+      workspaceRoot: ws,
+      isTrusted: true,
+      userSettings: { capture: { mcpEnabled: true } },
+      stdin,
+      stdout,
+      stderr,
+    });
+    server.start();
+
+    stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'vibelog_log_interaction',
+          arguments: {
+            prompt: 'Refactor src/auth.js strictly',
+            output: 'Done cleanly',
+            rating: 'worked',
+            chat_thread_id: 'mcp-thread-42',
+            chat_title: 'Auth refactor with sk-proj-1234567890abcdef123456',
+            expected_outcome: 'Keep token sk-proj-1234567890abcdef123456 scrubbed and tests green',
+          },
+        },
+      })}\n`
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    await server.whenIdle();
+    await server.shutdown();
+
+    const resp = JSON.parse(outLines[0]);
+    assert.equal(resp.result.isError, false);
+    const payload = JSON.parse(resp.result.content[0].text);
+    assert.equal(payload.chat_thread_id, 'mcp-thread-42');
+
+    const entries = await readEntries(ws);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].chat_thread_id, 'mcp-thread-42');
+    assert.equal(entries[0].chat_title.includes('sk-proj-'), false);
+    assert.ok(entries[0].chat_title.includes('[REDACTED:API_KEY]'));
+    assert.equal(entries[0].expected_outcome.includes('sk-proj-'), false);
+    assert.ok(entries[0].expected_outcome.includes('[REDACTED:API_KEY]'));
+  } finally {
+    await removeTempDir(ws);
+  }
+});

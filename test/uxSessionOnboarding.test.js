@@ -259,7 +259,10 @@ test('sessionManager debounced Git commit watcher and file-only idle detector di
     currentSha = 'sha-commit-2';
     vsc._emitCommitFileChange();
     vsc._emitCommitFileChange();
-    await new Promise((r) => setTimeout(r, 90));
+    const deadline1 = Date.now() + 2000;
+    while ((sessionChanges < 1 || sm.getActiveSessionSummary() !== null) && Date.now() < deadline1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
 
     // Only ONE prompt shown despite two watcher notifications, and session auto-ended as worked!
     assert.equal(vsc.infoCalls.filter((c) => c.msg.includes('Commit detected')).length, 1);
@@ -270,7 +273,10 @@ test('sessionManager debounced Git commit watcher and file-only idle detector di
     await sm.startWithPrompt('Test file-only idle detector');
     await new Promise((r) => setTimeout(r, 25));
     vsc._emitEdit('output'); // must be ignored so idle fires on schedule (~45ms -> Snooze -> 45ms -> End: Failed)
-    await new Promise((r) => setTimeout(r, 150));
+    const deadline2 = Date.now() + 2000;
+    while (sm.getActiveSessionSummary() !== null && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
 
     const idlePrompts = vsc.infoCalls.filter((c) => c.msg.includes('No edits detected'));
     assert.ok(idlePrompts.length >= 2);

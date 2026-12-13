@@ -5,10 +5,13 @@ const fsPromises = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { analyzeEntries } = require('../core/analyzer');
+const { learnUserBehaviors } = require('../core/behaviorLearner');
 const { renderAllCharts } = require('../core/charts');
+const { importChatTranscript, organizeChatSessions } = require('../core/chatOrganizer');
 const { ALLOWED_THEMES, resolveConfig } = require('../core/config');
 const { buildDashboardHtml } = require('../core/dashboardHtml');
 const { exportReportBundle, generateSummaryText, saveSingleChartAsset } = require('../core/export');
+const { analyzeProjectGaps } = require('../core/gapAnalyzer');
 const { savePastedPngAttachment } = require('../core/media');
 const { answerOfflineChat } = require('../core/offlineChat');
 const {
@@ -18,8 +21,13 @@ const {
   requestAiDeepCoach,
 } = require('../core/onlineService');
 const { buildPluginIntelligenceReport } = require('../core/pluginAnalyzer');
+const { buildCopyPasteReport, exportPresentationPptx } = require('../core/presentationExport');
 const { searchAll } = require('../core/searchEngine');
-const { getTelemetryPaths, readEntries } = require('../core/telemetry');
+const {
+  appendExpectedOutcomeUpdate,
+  getTelemetryPaths,
+  readEntries,
+} = require('../core/telemetry');
 const { createClock } = require('../core/time');
 
 const SECRET_ONLINE_API_KEY = 'vibelog.online.apiKey';
@@ -59,6 +67,7 @@ function createDashboardController({
   onToggleAutopilot = null,
   onStartLiveAutopilot = null,
   getAutopilotStateFn = null,
+  onSyncBehaviorAgents = null,
   redactor = null,
   fetchFn = null,
 }) {
@@ -191,6 +200,20 @@ function createDashboardController({
     const autopilotState =
       typeof getAutopilotStateFn === 'function' ? await Promise.resolve(getAutopilotStateFn()) : null;
 
+    const useCachedProjectHub = Boolean(liveTrusted && effectiveScope === 'project' && cachedHubContext);
+    const {
+      activeProjectXray,
+      activeGraph,
+      organizedChats,
+      gapReport,
+      behaviorProfile,
+    } = buildMistakeLabState({
+      entries,
+      config,
+      liveTrusted,
+      useCached: useCachedProjectHub,
+    });
+
     let hasApiKey = false;
     if (secretStorage && typeof secretStorage.get === 'function') {
       try {
@@ -243,9 +266,12 @@ function createDashboardController({
       },
       config,
       initialTab: requestedTab,
-      projectXray: liveTrusted ? cachedHubContext?.projectXray || null : null,
-      graph: liveTrusted ? cachedHubContext?.graph || null : null,
+      projectXray: activeProjectXray,
+      graph: activeGraph,
       searchIndex: liveTrusted ? cachedHubContext?.searchIndex || null : null,
+      organizedChats,
+      gapReport,
+      behaviorProfile,
       autopilotProfile: autopilotState?.profile || null,
       autopilotStatus: autopilotState?.status || null,
       scopeState: {
@@ -262,6 +288,35 @@ function createDashboardController({
     if (activePanel && activePanel.webview && typeof activePanel.webview.postMessage === 'function') {
       await activePanel.webview.postMessage(payload);
     }
+  }
+
+  function buildMistakeLabState({ entries, config, liveTrusted, useCached = false }) {
+    const activeProjectXray = liveTrusted ? cachedHubContext?.projectXray || null : null;
+    const activeGraph = liveTrusted ? cachedHubContext?.graph || null : null;
+    const organizedChats =
+      useCached && cachedHubContext?.organizedChats
+        ? cachedHubContext.organizedChats
+        : organizeChatSessions(entries, { config });
+    const gapReport =
+      useCached && cachedHubContext?.gapReport
+        ? cachedHubContext.gapReport
+        : analyzeProjectGaps({
+            entries,
+            projectXray: activeProjectXray,
+            graph: activeGraph,
+            config,
+          });
+    const behaviorProfile =
+      useCached && cachedHubContext?.behaviorProfile
+        ? cachedHubContext.behaviorProfile
+        : learnUserBehaviors({
+            entries,
+            organizedChats,
+            gapReport,
+            graph: activeGraph,
+            config,
+          });
+    return { activeProjectXray, activeGraph, organizedChats, gapReport, behaviorProfile };
   }
 
   async function handleMessage(msg) {
@@ -429,6 +484,16 @@ function createDashboardController({
         cachedHubContext = await collectHubContextFn({ workspaceRoot: activeWorkspaceRoot, entries });
         cachedHubRoot = activeWorkspaceRoot;
       }
+      const {
+        organizedChats: chatOrganized,
+        gapReport: chatGaps,
+        behaviorProfile: chatBehavior,
+      } = buildMistakeLabState({
+        entries,
+        config,
+        liveTrusted,
+        useCached: liveTrusted,
+      });
       const res = answerOfflineChat({
         question: typeof msg.question === 'string' ? msg.question : '',
         analysis,
@@ -438,6 +503,9 @@ function createDashboardController({
         graph: liveTrusted ? cachedHubContext?.graph || null : null,
         searchIndex: liveTrusted ? cachedHubContext?.searchIndex || null : null,
         pluginReport: liveTrusted ? cachedHubContext?.pluginReport || null : null,
+        organizedChats: chatOrganized,
+        gapReport: chatGaps,
+        behaviorProfile: chatBehavior,
       });
       await postToWebview({ type: 'offlineChatResult', ...res });
       return;
@@ -578,7 +646,77 @@ function createDashboardController({
       return;
     }
 
+    if (msg.type === 'copyReportFormat') {
+      const { config, capabilities } = getResolvedConfig();
+      const liveTrusted = Boolean(vscode.workspace?.isTrusted === true && capabilities.trusted);
+      const { entries } = await resolveEntriesAndStore(config);
+      const analysis = analyzeEntries(entries, config);
+      const activePlugins = liveTrusted ? cachedHubContext?.pluginReport || null : null;
+      const {
+        activeProjectXray,
+        activeGraph,
+        organizedChats,
+        gapReport,
+        behaviorProfile,
+      } = buildMistakeLabState({
+        entries,
+        config,
+        liveTrusted,
+        useCached: liveTrusted,
+      });
+      const reports = await buildCopyPasteReport({
+        entries,
+        analysis,
+        projectXray: activeProjectXray,
+        graph: activeGraph,
+        pluginReport: activePlugins,
+        organizedChats,
+        gapReport,
+        behaviorProfile,
+        config,
+        redactor,
+      });
+      const fmt =
+        msg.format === 'pptOutline' || msg.format === 'plainText' || msg.format === 'htmlFragment'
+          ? msg.format
+          : 'markdown';
+      const text = reports[fmt] || reports.markdown;
+      const formatLabel =
+        fmt === 'pptOutline'
+          ? 'PPT Outline (8 Slides)'
+          : fmt === 'plainText'
+            ? 'Plain / Slack Report'
+            : fmt === 'htmlFragment'
+              ? 'HTML Fragment'
+              : 'Full Markdown Report';
+      if (typeof vscode.env?.clipboard?.writeText === 'function') {
+        await vscode.env.clipboard.writeText(text);
+      }
+      await postToWebview({ type: 'copyReportResult', ok: true, formatLabel, text });
+      vscode.window.showInformationMessage(`VibeLog: Copied ${formatLabel} to clipboard.`);
+      return;
+    }
+
     if (!vscode.workspace.isTrusted || !activeWorkspaceRoot) {
+      if (msg.type === 'importChatTranscript' || msg.type === 'pickImportChatFile') {
+        await postToWebview({
+          type: 'importChatResult',
+          ok: false,
+          error: 'Workspace is untrusted or closed; transcript import is disabled.',
+        });
+      } else if (msg.type === 'exportPptx') {
+        await postToWebview({
+          type: 'pptxExportResult',
+          ok: false,
+          error: 'Workspace is untrusted or closed; PPTX export is disabled.',
+        });
+      } else if (msg.type === 'syncBehaviorAgents') {
+        await postToWebview({
+          type: 'behaviorSyncResult',
+          ok: false,
+          message: 'Workspace is untrusted or closed; AGENTS.md sync is disabled.',
+        });
+      }
       vscode.window.showWarningMessage(
         'VibeLog: Write/export actions are disabled in untrusted workspaces.'
       );
@@ -666,6 +804,128 @@ function createDashboardController({
             const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(realTarget));
             await vscode.window.showTextDocument(doc);
           }
+        }
+      } else if (msg.type === 'importChatTranscript') {
+        const res = await importChatTranscript({
+          rawText: typeof msg.rawText === 'string' ? msg.rawText : '',
+          format: typeof msg.format === 'string' ? msg.format : 'auto',
+          chatTitle: typeof msg.chatTitle === 'string' && msg.chatTitle.trim() ? msg.chatTitle.trim() : null,
+          sourceLabel: 'webview-paste',
+          workspaceRoot: activeWorkspaceRoot,
+          redactor,
+          clock,
+        });
+        cachedHubContext = null;
+        requestedTab = 'mistakes';
+        await renderPanel();
+        await postToWebview({ type: 'importChatResult', ok: true, ...res });
+        vscode.window.showInformationMessage(
+          `VibeLog: Imported ${res.importedCount} turn(s) (${res.skippedDuplicatesCount} duplicate(s) skipped).`
+        );
+      } else if (msg.type === 'pickImportChatFile') {
+        if (typeof vscode.window?.showOpenDialog !== 'function') {
+          await postToWebview({
+            type: 'importChatResult',
+            ok: false,
+            error: 'File picker API unavailable.',
+          });
+          return;
+        }
+        const picked = await vscode.window.showOpenDialog({
+          canSelectMany: false,
+          openLabel: 'Import Chat Transcript',
+          filters: { 'Chat Transcripts': ['md', 'json', 'jsonl', 'txt'] },
+        });
+        const filePath = picked && picked[0] && picked[0].fsPath ? picked[0].fsPath : null;
+        if (!filePath) {
+          return;
+        }
+        const res = await importChatTranscript({
+          filePath,
+          workspaceRoot: activeWorkspaceRoot,
+          redactor,
+          clock,
+        });
+        cachedHubContext = null;
+        requestedTab = 'mistakes';
+        await renderPanel();
+        await postToWebview({ type: 'importChatResult', ok: true, ...res });
+        vscode.window.showInformationMessage(
+          `VibeLog: Imported ${res.importedCount} turn(s) from ${path.basename(filePath)}.`
+        );
+      } else if (msg.type === 'updateExpectedOutcome') {
+        const entryId = typeof msg.entryId === 'string' ? msg.entryId.trim() : '';
+        if (!entryId) {
+          throw new Error('Missing target entryId for expected outcome update.');
+        }
+        const expectedOutcome = typeof msg.expectedOutcome === 'string' ? msg.expectedOutcome : '';
+        const updated = await appendExpectedOutcomeUpdate(activeWorkspaceRoot, entryId, expectedOutcome, {
+          redactor,
+          clock,
+        });
+        cachedHubContext = null;
+        requestedTab = 'mistakes';
+        await renderPanel();
+        await postToWebview({
+          type: 'expectedOutcomeSaved',
+          ok: true,
+          entryId: updated.entry_id,
+          expectedOutcome: updated.expected_outcome || '',
+        });
+      } else if (msg.type === 'exportPptx') {
+        const { config } = getResolvedConfig();
+        const { entries } = await resolveEntriesAndStore(config);
+        const analysis = analyzeEntries(entries, config);
+        if (!cachedHubContext && typeof collectHubContextFn === 'function') {
+          cachedHubContext = await collectHubContextFn({ workspaceRoot: activeWorkspaceRoot, entries });
+          cachedHubRoot = activeWorkspaceRoot;
+        }
+        const activePlugins = cachedHubContext?.pluginReport || null;
+        const {
+          activeProjectXray,
+          activeGraph,
+          organizedChats,
+          gapReport,
+          behaviorProfile,
+        } = buildMistakeLabState({
+          entries,
+          config,
+          liveTrusted: true,
+          useCached: true,
+        });
+        const res = await exportPresentationPptx({
+          workspaceRoot: activeWorkspaceRoot,
+          isTrusted: true,
+          entries,
+          analysis,
+          projectXray: activeProjectXray,
+          graph: activeGraph,
+          pluginReport: activePlugins,
+          organizedChats,
+          gapReport,
+          behaviorProfile,
+          config,
+          redactor,
+          clock,
+        });
+        await postToWebview({
+          type: 'pptxExportResult',
+          ok: true,
+          outputPath: res.outputPath,
+          slideCount: res.slideCount,
+          bytes: res.bytes,
+        });
+        vscode.window.showInformationMessage(
+          `VibeLog: Exported ${res.slideCount}-slide PowerPoint deck to ${res.outputPath}`
+        );
+      } else if (msg.type === 'syncBehaviorAgents') {
+        if (typeof onSyncBehaviorAgents === 'function') {
+          const syncRes = await onSyncBehaviorAgents(activeWorkspaceRoot);
+          await postToWebview({
+            type: 'behaviorSyncResult',
+            ok: Boolean(syncRes?.applied),
+            message: syncRes?.message || 'Completed AGENTS.md behavior check.',
+          });
         }
       }
     } catch (err) {

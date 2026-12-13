@@ -72,6 +72,18 @@ const VIBELOG_TOOL_SCHEMA = Object.freeze({
         description: 'Model identifier or null when unknown (never guessed).',
       },
       duration_sec: { type: 'number', minimum: 0 },
+      chat_thread_id: {
+        type: ['string', 'null'],
+        description: 'Optional chat thread ID for grouping multi-chat sessions.',
+      },
+      chat_title: {
+        type: ['string', 'null'],
+        description: 'Optional human-readable title for the chat thread (redacted fail-closed).',
+      },
+      expected_outcome: {
+        type: ['string', 'null'],
+        description: 'Optional explicit expected outcome for Given/Expected/Got comparison (redacted fail-closed).',
+      },
     },
   },
 });
@@ -330,6 +342,18 @@ function createMcpServer({
           category: args.category ?? null,
           summary: typeof args.summary === 'string' ? args.summary : null,
           steps: Array.isArray(args.steps) ? args.steps : [],
+          chat_thread_id:
+            typeof args.chat_thread_id === 'string' && args.chat_thread_id.trim()
+              ? args.chat_thread_id.trim()
+              : null,
+          chat_title:
+            typeof args.chat_title === 'string' && args.chat_title.trim()
+              ? args.chat_title.trim()
+              : null,
+          expected_outcome:
+            typeof args.expected_outcome === 'string' && args.expected_outcome.trim()
+              ? args.expected_outcome.trim()
+              : null,
         },
         { redactor, clock }
       );
@@ -374,6 +398,7 @@ function createMcpServer({
               lesson_version: saved.lesson_version,
               score: saved.score,
               category: saved.category,
+              chat_thread_id: saved.chat_thread_id || null,
               steps_count: Array.isArray(saved.steps) ? saved.steps.length : 0,
             }),
           },

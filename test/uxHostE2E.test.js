@@ -246,6 +246,10 @@ test('Wave 4 E2E: extensionHost.activate registers all 18 commands non-blocking,
       'vibelog.start',
       'vibelog.toggleAutopilot',
       'vibelog.revokeMainFolderPermission',
+      'vibelog.openMistakeLab',
+      'vibelog.importChatHistory',
+      'vibelog.copyReport',
+      'vibelog.exportPptx',
     ]) {
       assert.equal(mockVscode.registeredCommands.has(cmd), true, `Missing command: ${cmd}`);
     }
@@ -299,7 +303,7 @@ test('Wave 4 manifest, .vscodeignore, zero runtime deps, core isolation, and jar
   const rootDir = path.join(__dirname, '..');
   const pkg = JSON.parse(await fs.readFile(path.join(rootDir, 'package.json'), 'utf8'));
 
-  assert.equal(pkg.version, '0.5.0');
+  assert.equal(pkg.version, '0.6.0');
   assert.deepEqual(pkg.dependencies, {});
   assert.deepEqual(pkg.devDependencies, {});
   assert.equal(pkg.capabilities.untrustedWorkspaces.supported, 'limited');
@@ -322,6 +326,10 @@ test('Wave 4 manifest, .vscodeignore, zero runtime deps, core isolation, and jar
 
   assert.ok(pkg.contributes.keybindings.some((k) => k.command === 'vibelog.start' && k.key === 'ctrl+alt+v'));
   assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.openPromptBar'));
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.openMistakeLab'));
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.importChatHistory'));
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.copyReport'));
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.exportPptx'));
   assert.equal(pkg.contributes.keybindings.some((k) => k.key === 'ctrl+shift+v'), false);
 
   const vscodeignore = await fs.readFile(path.join(rootDir, '.vscodeignore'), 'utf8');
@@ -717,6 +725,187 @@ test('v0.5.0 Host E2E: VibeLog: Start permission gating, 0-session X-Ray + Graph
   } finally {
     await host.deactivate();
     await fs.unlink(outsideFile).catch(() => {});
+    await removeTempDir(ws);
+  }
+});
+
+test('v0.6.0 Host E2E: Mistake Lab, Multi-Chat Import, Edit Expected, Copy Report, PPTX Export & Behavior AGENTS.md Sync', async () => {
+  const ws = await createTempWorkspace();
+  const baseMock = createFullExtensionHostMockVscode(ws);
+  const agentsPath = path.join(ws, 'AGENTS.md');
+  const existingAgents = 'User Custom Team Rule\r\nDo not delete.\r\n';
+  await fs.writeFile(agentsPath, existingAgents, 'utf8');
+
+  const createdPanels = [];
+  const postedMessages = [];
+  const webviewListeners = [];
+  const clipboardWrites = [];
+  let trusted = true;
+  let approveAgentsSync = true;
+
+  const mockVscode = {
+    ...baseMock,
+    ConfigurationTarget: { Global: 1, Workspace: 2 },
+    ViewColumn: { One: 1 },
+    Uri: { file: (fsPath) => ({ fsPath, toString: () => `file://${fsPath}` }) },
+    extensions: { all: [] },
+    env: {
+      appName: 'Antigravity',
+      clipboard: {
+        async writeText(txt) {
+          clipboardWrites.push(txt);
+        },
+      },
+    },
+    workspace: {
+      ...baseMock.workspace,
+      get isTrusted() {
+        return trusted;
+      },
+      onDidSaveTextDocument: () => ({ dispose: () => {} }),
+      getConfiguration() {
+        return {
+          inspect: () => undefined,
+          async update() {},
+        };
+      },
+    },
+    window: {
+      ...baseMock.window,
+      async showQuickPick(items) {
+        return items[1] || items[0];
+      },
+      async showInformationMessage(msg, ...rest) {
+        if (msg.includes('Welcome to VibeLog')) return 'Skip Setup';
+        if (msg.includes('AGENTS.md')) {
+          return approveAgentsSync ? 'Approve & Apply' : undefined;
+        }
+        return undefined;
+      },
+      createWebviewPanel(_id, title) {
+        const panel = {
+          title,
+          webview: {
+            cspSource: 'vscode-webview:',
+            html: '',
+            asWebviewUri: (uri) => uri,
+            postMessage: async (m) => {
+              postedMessages.push(m);
+              return true;
+            },
+            onDidReceiveMessage: (fn) => {
+              webviewListeners.push(fn);
+              return { dispose: () => {} };
+            },
+          },
+          reveal() {},
+          onDidDispose() {},
+          dispose() {},
+        };
+        createdPanels.push(panel);
+        return panel;
+      },
+    },
+  };
+
+  const host = loadHost(mockVscode);
+  const context = {
+    workspaceState: createMemento(),
+    globalState: createMemento(),
+    subscriptions: [],
+  };
+
+  try {
+    host.activate(context, { globalStoreDir: path.join(ws, '.global-v06-test') });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Open Mistake Lab tab
+    await mockVscode.registeredCommands.get('vibelog.openMistakeLab')();
+    assert.equal(createdPanels.length, 1);
+    assert.ok(createdPanels[0].webview.html.includes('id="tab-btn-mistakes"'));
+
+    // 2. Import multi-chat transcript with secret + duplicate check
+    const rawChat = [
+      'User: Fix auth timeout with sk-proj-1234567890abcdef123456 on src/auth.js',
+      'Assistant: Applied timeout guard but hit TypeError in auth.js.',
+    ].join('\n');
+    await webviewListeners[0]({
+      type: 'importChatTranscript',
+      rawText: rawChat,
+      format: 'turns',
+      chatTitle: 'Auth Debug Chat',
+    });
+    const impReply = postedMessages.find((m) => m.type === 'importChatResult');
+    assert.ok(impReply && impReply.ok);
+    assert.equal(impReply.importedCount, 1);
+    const entries = await readEntries(ws);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].prompt.includes('sk-proj-'), false);
+    assert.ok(entries[0].prompt.includes('[REDACTED:API_KEY]'));
+    assert.equal(entries[0].chat_title, 'Auth Debug Chat');
+
+    // Duplicate re-import skipped via content_hash
+    await webviewListeners[0]({
+      type: 'importChatTranscript',
+      rawText: rawChat,
+      format: 'turns',
+      chatTitle: 'Auth Debug Chat',
+    });
+    const dupReply = postedMessages.filter((m) => m.type === 'importChatResult')[1];
+    assert.ok(dupReply && dupReply.ok);
+    assert.equal(dupReply.importedCount, 0);
+    assert.equal(dupReply.skippedDuplicatesCount, 1);
+
+    // 3. Edit Expected Outcome inline via updateExpectedOutcome
+    await webviewListeners[0]({
+      type: 'updateExpectedOutcome',
+      entryId: entries[0].entry_id,
+      expectedOutcome: 'Auth timeout passes strictly under sk-proj-1234567890abcdef123456 removal and unit tests pass',
+    });
+    const expSaved = postedMessages.find((m) => m.type === 'expectedOutcomeSaved');
+    assert.ok(expSaved && expSaved.ok);
+    assert.equal(expSaved.expectedOutcome.includes('sk-proj-'), false);
+    assert.ok(expSaved.expectedOutcome.includes('[REDACTED:API_KEY]'));
+
+    // 4. Copy 8-Slide PPT Outline & Full Report via clipboard
+    await webviewListeners[0]({ type: 'copyReportFormat', format: 'pptOutline' });
+    const copyRes = postedMessages.find((m) => m.type === 'copyReportResult');
+    assert.ok(copyRes && copyRes.ok);
+    assert.ok(copyRes.text.includes('## Slide 1:'));
+    assert.ok(clipboardWrites[0].includes('## Slide 8:'));
+    assert.equal(clipboardWrites[0].includes('sk-proj-'), false);
+
+    // Also test direct Command Palette copyReport command
+    const cmdCopyRes = await mockVscode.registeredCommands.get('vibelog.copyReport')('plainText');
+    assert.ok(cmdCopyRes && cmdCopyRes.text.includes('VIBELOG SESSION SUMMARY'));
+
+    // 5. Export valid OOXML .pptx binary inside .vibelog/exports/
+    await webviewListeners[0]({ type: 'exportPptx' });
+    const pptxRes = postedMessages.find((m) => m.type === 'pptxExportResult');
+    assert.ok(pptxRes && pptxRes.ok);
+    assert.ok(pptxRes.outputPath.endsWith('.pptx'));
+    const pptxBytes = await fs.readFile(pptxRes.outputPath);
+    assert.equal(pptxBytes[0], 0x50); // P
+    assert.equal(pptxBytes[1], 0x4b); // K
+
+    // 6. Sync Behavior Rules to AGENTS.md (preserves external CRLF + text)
+    await webviewListeners[0]({ type: 'syncBehaviorAgents' });
+    const syncRes = postedMessages.find((m) => m.type === 'behaviorSyncResult');
+    assert.ok(syncRes && syncRes.ok);
+    const updatedAgents = await fs.readFile(agentsPath, 'utf8');
+    assert.ok(updatedAgents.startsWith(existingAgents));
+    assert.ok(updatedAgents.includes('<!-- VIBELOG:START -->'));
+    assert.ok(updatedAgents.includes('How to Work With This User'));
+
+    // 7. Untrusted workspace refuses PPTX export, transcript import & AGENTS.md sync
+    trusted = false;
+    const cmdPptxUntrusted = await mockVscode.registeredCommands.get('vibelog.exportPptx')();
+    assert.equal(cmdPptxUntrusted, null);
+    await webviewListeners[0]({ type: 'exportPptx' });
+    const blockedPptx = postedMessages.filter((m) => m.type === 'pptxExportResult').pop();
+    assert.equal(blockedPptx.ok, false);
+  } finally {
+    await host.deactivate();
     await removeTempDir(ws);
   }
 });

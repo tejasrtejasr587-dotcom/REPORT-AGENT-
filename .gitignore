@@ -1,4 +1,6 @@
 .vibelog/
+vibelog-data/
+VIBELOG.html
 node_modules/
 *.vsix
 .DS_Store

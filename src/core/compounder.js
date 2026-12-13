@@ -289,6 +289,73 @@ async function previewCompoundChanges(workspaceRoot, entries, config = DEFAULT_C
 }
 
 /**
+ * Builds a preview syncing learned AI User Behavior rules ("How to Work With This User")
+ * cleanly into the managed `<!-- VIBELOG:START --> ... <!-- VIBELOG:END -->` block of `AGENTS.md`.
+ * Does NOT touch disk until `applyCompoundChanges` receives explicit approval + trust.
+ */
+async function previewBehaviorAgentsSync(
+  workspaceRoot,
+  behaviorRules = [],
+  entries = [],
+  config = DEFAULT_CONFIG,
+  options = {}
+) {
+  const analysis = analyzeEntries(entries, config, options);
+  const baseRules = buildDeterministicRules(analysis, config);
+  const cleanExtra = Array.isArray(behaviorRules)
+    ? behaviorRules.filter(
+        (r) => r && typeof r.title === 'string' && typeof r.guidance === 'string'
+      )
+    : [];
+  const merged = [...baseRules];
+  for (const er of cleanExtra) {
+    if (!merged.some((b) => b.id === er.id || b.title === er.title)) {
+      merged.push({
+        id: er.id || `behavior-${merged.length + 1}`,
+        title: er.title,
+        evidence: er.evidence || 'Observed user behavior profile',
+        guidance: er.guidance,
+      });
+    }
+  }
+
+  const { lessonVersion, markdown } = buildLessonsMarkdown(merged, analysis);
+  const lessonsPath = path.join(workspaceRoot, '.vibelog', 'LESSONS.md');
+  const agentsPath = path.join(workspaceRoot, 'AGENTS.md');
+
+  let currentLessons = null;
+  try {
+    currentLessons = await fs.readFile(lessonsPath, 'utf8');
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+
+  let currentAgents = null;
+  try {
+    currentAgents = await fs.readFile(agentsPath, 'utf8');
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+
+  const eol = currentAgents && currentAgents.includes('\r\n') ? '\r\n' : '\n';
+  const managedBlock = buildManagedAgentsBlock(merged, lessonVersion, eol);
+  const nextAgents = spliceManagedAgentsBlock(currentAgents, managedBlock);
+
+  return {
+    lessonVersion,
+    rules: merged,
+    lessonsPath,
+    lessonsContent: markdown,
+    lessonsChanged: currentLessons !== markdown,
+    agentsPath,
+    currentAgentsContent: currentAgents,
+    nextAgentsContent: nextAgents,
+    agentsChanged: currentAgents !== nextAgents,
+    agentsDiff: createLineDiff(currentAgents, nextAgents, 'AGENTS.md'),
+  };
+}
+
+/**
  * Writes `.vibelog/LESSONS.md` and `AGENTS.md` ONLY when `isTrusted === true`
  * and `approved === true`.
  */
@@ -434,6 +501,7 @@ module.exports = {
   buildManagedAgentsBlock,
   createLineDiff,
   formatLessonForApproval,
+  previewBehaviorAgentsSync,
   previewCompoundChanges,
   readActiveLessonVersion,
   spliceManagedAgentsBlock,

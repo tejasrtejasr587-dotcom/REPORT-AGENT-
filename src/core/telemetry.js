@@ -39,6 +39,7 @@ const VALID_EVENT_TYPES = new Set([
   'rating',
   'attachment',
   'note',
+  'expected_outcome',
   'migration',
 ]);
 const VALID_IDES = new Set(['vscode', 'antigravity']);
@@ -287,6 +288,10 @@ function createEmptyEntry(entryId) {
     lesson_version: null,
     screenshot_paths: [],
     notes: [],
+    chat_thread_id: null,
+    chat_title: null,
+    expected_outcome: null,
+    content_hash: null,
   };
 }
 
@@ -450,7 +455,10 @@ function replayTelemetryRecords(records, options = {}) {
     }
 
     const isCompactDelta =
-      raw.event_type === 'rating' || raw.event_type === 'attachment' || raw.event_type === 'note';
+      raw.event_type === 'rating' ||
+      raw.event_type === 'attachment' ||
+      raw.event_type === 'note' ||
+      raw.event_type === 'expected_outcome';
     let entry = byId.get(raw.entry_id);
     const isNew = !entry;
 
@@ -661,6 +669,21 @@ function replayTelemetryRecords(records, options = {}) {
         text: raw.note_text,
       });
     }
+    if (typeof raw.chat_thread_id === 'string' && raw.chat_thread_id.trim()) {
+      entry.chat_thread_id = raw.chat_thread_id.trim();
+    }
+    if (typeof raw.chat_title === 'string' && raw.chat_title.trim()) {
+      entry.chat_title = raw.chat_title.trim();
+    }
+    if (raw.expected_outcome !== undefined) {
+      entry.expected_outcome =
+        typeof raw.expected_outcome === 'string' && raw.expected_outcome.trim()
+          ? raw.expected_outcome.trim()
+          : null;
+    }
+    if (typeof raw.content_hash === 'string' && raw.content_hash.trim()) {
+      entry.content_hash = raw.content_hash.trim();
+    }
   }
 
   return Array.from(byId.values());
@@ -786,12 +809,30 @@ async function redactIncomingFields(redactor, payload) {
     }
   }
 
+  const normalizedChatTitle =
+    typeof payload.chat_title === 'string' && payload.chat_title.trim()
+      ? payload.chat_title.trim().slice(0, 160)
+      : null;
+  const redactedChatTitle =
+    normalizedChatTitle !== null ? (await redactor.redactText(normalizedChatTitle)).text : null;
+
+  const normalizedExpectedOutcome =
+    typeof payload.expected_outcome === 'string' && payload.expected_outcome.trim()
+      ? payload.expected_outcome.trim().slice(0, 1000)
+      : null;
+  const redactedExpectedOutcome =
+    normalizedExpectedOutcome !== null
+      ? (await redactor.redactText(normalizedExpectedOutcome)).text
+      : null;
+
   return {
     prompt: redactedPrompt,
     output: redactedOutput,
     tags: normalizeTags(redactedTags),
     summary: redactedSummary,
     steps: redactedSteps,
+    chat_title: redactedChatTitle,
+    expected_outcome: redactedExpectedOutcome,
   };
 }
 
@@ -855,6 +896,14 @@ async function appendEntry(workspaceRoot, input, deps) {
     steps: redacted.steps,
     lesson_version: resolvedLessonVersion,
     screenshot_paths: normalizeStringArray(input.screenshot_paths, true),
+    ...(typeof input.chat_thread_id === 'string' && input.chat_thread_id.trim()
+      ? { chat_thread_id: input.chat_thread_id.trim() }
+      : {}),
+    ...(redacted.chat_title ? { chat_title: redacted.chat_title } : {}),
+    ...(redacted.expected_outcome ? { expected_outcome: redacted.expected_outcome } : {}),
+    ...(typeof input.content_hash === 'string' && input.content_hash.trim()
+      ? { content_hash: input.content_hash.trim() }
+      : {}),
   };
 
   await fs.mkdir(vibelogDir, { recursive: true });
@@ -968,6 +1017,60 @@ async function appendRatingUpdate(workspaceRoot, update, deps) {
 }
 
 /**
+ * Appends a compact `expected_outcome` delta record to `.vibelog/telemetry.jsonl`
+ * and mirrors to `.vibelog/log.txt` under `.write.lock` after fail-closed redaction.
+ */
+async function appendExpectedOutcomeUpdate(workspaceRoot, entryId, expectedOutcome, options = {}) {
+  const { redactor, clock = createClock(), lockOptions = {} } = options || {};
+  if (typeof entryId !== 'string' || entryId.trim().length === 0) {
+    throw new Error('appendExpectedOutcomeUpdate requires a valid entry_id');
+  }
+  const cleanRaw = typeof expectedOutcome === 'string' ? expectedOutcome.trim() : '';
+  const redacted = await redactIncomingFields(redactor, {
+    expected_outcome: cleanRaw || null,
+  });
+  const ts = options.event_timestamp || clock.nowIso();
+
+  const delta = {
+    schema_version: SCHEMA_VERSION,
+    entry_id: entryId.trim(),
+    event_type: 'expected_outcome',
+    event_timestamp: ts,
+    expected_outcome: redacted.expected_outcome,
+  };
+
+  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(workspaceRoot);
+  await fs.mkdir(vibelogDir, { recursive: true });
+
+  await withWriteLock(
+    lockPath,
+    async () => {
+      const existing = await readRawTelemetryRecords(telemetryPath);
+      const exists = existing.some((r) => r.entry_id === delta.entry_id);
+      if (!exists) {
+        throw new Error(`Cannot update expected_outcome for unknown entry_id: ${delta.entry_id}`);
+      }
+
+      const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+      await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
+      await fs.appendFile(
+        logPath,
+        formatMirrorUpdateBlock({
+          entry_id: delta.entry_id,
+          ts,
+          event_type: 'expected_outcome',
+          note: delta.expected_outcome ? `expected=${delta.expected_outcome}` : 'expected=cleared',
+        }),
+        'utf8'
+      );
+    },
+    lockOptions
+  );
+
+  return delta;
+}
+
+/**
  * Appends a compact `attachment` delta record to `.vibelog/telemetry.jsonl`
  * and a compact `[UPDATE ...]` block to `.vibelog/log.txt` under `.write.lock`.
  */
@@ -1014,6 +1117,60 @@ async function appendAttachmentUpdate(workspaceRoot, update, deps) {
           ts,
           event_type: 'attachment',
           screenshot_paths: merged,
+        }),
+        'utf8'
+      );
+    },
+    lockOptions
+  );
+
+  return delta;
+}
+
+/**
+ * Appends a compact `expected_outcome` delta record to `.vibelog/telemetry.jsonl`
+ * and mirrors to `.vibelog/log.txt` under `.write.lock` after fail-closed redaction.
+ */
+async function appendExpectedOutcomeUpdate(workspaceRoot, entryId, expectedOutcome, options = {}) {
+  const { redactor, clock = createClock(), lockOptions = {} } = options || {};
+  if (typeof entryId !== 'string' || entryId.trim().length === 0) {
+    throw new Error('appendExpectedOutcomeUpdate requires a valid entry_id');
+  }
+  const cleanRaw = typeof expectedOutcome === 'string' ? expectedOutcome.trim() : '';
+  const redacted = await redactIncomingFields(redactor, {
+    expected_outcome: cleanRaw || null,
+  });
+  const ts = options.event_timestamp || clock.nowIso();
+
+  const delta = {
+    schema_version: SCHEMA_VERSION,
+    entry_id: entryId.trim(),
+    event_type: 'expected_outcome',
+    event_timestamp: ts,
+    expected_outcome: redacted.expected_outcome,
+  };
+
+  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(workspaceRoot);
+  await fs.mkdir(vibelogDir, { recursive: true });
+
+  await withWriteLock(
+    lockPath,
+    async () => {
+      const existing = await readRawTelemetryRecords(telemetryPath);
+      const exists = existing.some((r) => r.entry_id === delta.entry_id);
+      if (!exists) {
+        throw new Error(`Cannot update expected_outcome for unknown entry_id: ${delta.entry_id}`);
+      }
+
+      const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+      await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
+      await fs.appendFile(
+        logPath,
+        formatMirrorUpdateBlock({
+          entry_id: delta.entry_id,
+          ts,
+          event_type: 'expected_outcome',
+          note: delta.expected_outcome ? `expected=${delta.expected_outcome}` : 'expected=cleared',
         }),
         'utf8'
       );
@@ -1086,6 +1243,60 @@ async function appendNoteUpdate(workspaceRoot, entryId, noteText, options = {}) 
   return delta;
 }
 
+/**
+ * Appends a compact `expected_outcome` delta record to `.vibelog/telemetry.jsonl`
+ * and mirrors to `.vibelog/log.txt` under `.write.lock` after fail-closed redaction.
+ */
+async function appendExpectedOutcomeUpdate(workspaceRoot, entryId, expectedOutcome, options = {}) {
+  const { redactor, clock = createClock(), lockOptions = {} } = options || {};
+  if (typeof entryId !== 'string' || entryId.trim().length === 0) {
+    throw new Error('appendExpectedOutcomeUpdate requires a valid entry_id');
+  }
+  const cleanRaw = typeof expectedOutcome === 'string' ? expectedOutcome.trim() : '';
+  const redacted = await redactIncomingFields(redactor, {
+    expected_outcome: cleanRaw || null,
+  });
+  const ts = options.event_timestamp || clock.nowIso();
+
+  const delta = {
+    schema_version: SCHEMA_VERSION,
+    entry_id: entryId.trim(),
+    event_type: 'expected_outcome',
+    event_timestamp: ts,
+    expected_outcome: redacted.expected_outcome,
+  };
+
+  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(workspaceRoot);
+  await fs.mkdir(vibelogDir, { recursive: true });
+
+  await withWriteLock(
+    lockPath,
+    async () => {
+      const existing = await readRawTelemetryRecords(telemetryPath);
+      const exists = existing.some((r) => r.entry_id === delta.entry_id);
+      if (!exists) {
+        throw new Error(`Cannot update expected_outcome for unknown entry_id: ${delta.entry_id}`);
+      }
+
+      const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+      await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
+      await fs.appendFile(
+        logPath,
+        formatMirrorUpdateBlock({
+          entry_id: delta.entry_id,
+          ts,
+          event_type: 'expected_outcome',
+          note: delta.expected_outcome ? `expected=${delta.expected_outcome}` : 'expected=cleared',
+        }),
+        'utf8'
+      );
+    },
+    lockOptions
+  );
+
+  return delta;
+}
+
 function toBaseMirroredRecord(entry, workspaceNameFallback = null) {
   const hasNotes = Array.isArray(entry.notes) && entry.notes.length > 0;
   const record = {
@@ -1126,6 +1337,10 @@ function toBaseMirroredRecord(entry, workspaceNameFallback = null) {
     steps: normalizeSteps(entry.steps),
     lesson_version: entry.lesson_version ?? null,
     screenshot_paths: normalizeStringArray(entry.screenshot_paths, true),
+    ...(entry.chat_thread_id ? { chat_thread_id: entry.chat_thread_id } : {}),
+    ...(entry.chat_title ? { chat_title: entry.chat_title } : {}),
+    ...(entry.expected_outcome ? { expected_outcome: entry.expected_outcome } : {}),
+    ...(entry.content_hash ? { content_hash: entry.content_hash } : {}),
   };
 
   const noteDeltas = hasNotes
@@ -1473,6 +1688,7 @@ module.exports = {
   VALID_RATINGS,
   appendAttachmentUpdate,
   appendEntry,
+  appendExpectedOutcomeUpdate,
   appendNoteUpdate,
   appendRatingUpdate,
   createEmptyEntry,
