@@ -90,3 +90,23 @@ test('analyzeProjectGaps detects cross-chat CONTEXT_DROP_ACROSS_CHATS and falls 
   assert.equal(zeroReport.gaps[0].rootCauseCategory, 'LIVE_WORKSPACE_DIAGNOSTIC');
   assert.ok(formatMistakeLabMarkdown(zeroReport).includes('src/broken.js'));
 });
+
+test('extractGivenExpectedGot infers Expected from Prompt (never Summary) and classifies GIT_TLS_OR_PUSH failures', () => {
+  const gap = extractGivenExpectedGot({
+    entry_id: 'gap-git-1',
+    prompt: 'Push release commit and tags cleanly to GitHub origin main.',
+    summary: 'Failed during git push due to schannel TLS certificate error',
+    output: 'fatal: schannel: SEC_E_UNTRUSTED_ROOT',
+    rating: 'failed',
+    score: 20,
+    diagnostics: { before: [], errors_added: 0, error_codes_added: [] },
+  });
+
+  assert.equal(gap.expectedSource, 'inferred');
+  assert.ok(gap.expected.includes('Push release commit'));
+  assert.equal(gap.expected.includes('Failed during git push'), false);
+  assert.equal(gap.rootCauseCategory, 'GIT_TLS_OR_PUSH');
+  assert.ok(gap.rootCause.includes('schannel'));
+  assert.ok(gap.fixRecipe.includes('sslBackend'));
+  assert.ok(gap.correctedPrompt.includes('GIT_TLS_OR_PUSH'));
+});

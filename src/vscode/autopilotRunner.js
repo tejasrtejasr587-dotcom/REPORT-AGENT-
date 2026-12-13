@@ -7,7 +7,9 @@ const {
   executeAutopilotOrder,
   inferAutoRating,
   loadAutopilotProfile,
+  matchesAnyIgnoreGlob,
   saveAutopilotProfile,
+  shouldSkipEmptyAutopilotSession,
 } = require('../core/autopilot');
 const { normalizeRelativePath } = require('../core/diagnostics');
 
@@ -41,6 +43,7 @@ function createAutopilotRunner({
   let disposed = false;
   let lastRunSummary = null;
   let sessionsSinceCompound = 0;
+  const savedFilesInSession = new Set();
 
   let saveTimer = null;
   let idleTimer = null;
@@ -159,11 +162,42 @@ function createAutopilotRunner({
       const active = sessionManager?.getActiveSessionSummary?.();
       let endedEntry = null;
       if (active) {
+        const trackedFiles = Array.from(
+          new Set([
+            ...(Array.isArray(active.filesTouched) ? active.filesTouched : []),
+            ...(active.activeFile ? [active.activeFile] : []),
+            ...savedFilesInSession,
+          ])
+        ).filter((f) => !matchesAnyIgnoreGlob(f, profile.rules?.ignoreGlobs || []));
+
+        const isAutomatedStart =
+          active.capture_source === 'autopilot' ||
+          String(active.prompt || '').startsWith('Autopilot ') ||
+          !String(active.prompt || '').trim();
+        const emptyAuto =
+          isAutomatedStart &&
+          shouldSkipEmptyAutopilotSession({
+            prompt: '',
+            filesTouched: trackedFiles,
+            linesAdded: active.linesAdded || 0,
+            linesRemoved: active.linesRemoved || 0,
+            errorsFixed: active.liveErrorsDelta?.errors_fixed || 0,
+            errorsAdded: active.liveErrorsDelta?.errors_added || 0,
+            ignoreGlobs: profile.rules?.ignoreGlobs,
+          });
+
+        if (emptyAuto && typeof sessionManager.discardActiveSession === 'function') {
+          await sessionManager.discardActiveSession();
+          savedFilesInSession.clear();
+          lastRunSummary = `${reason}: skipped empty automated session (0 non-ignored changes)`;
+          return { ran: true, skippedEmptySession: true, endedEntry: null };
+        }
+
         const autoDecision = profile.rules?.autoRateWhenSilent
           ? inferAutoRating({
               errors_added: active.liveErrorsDelta?.errors_added || 0,
               errors_fixed: active.liveErrorsDelta?.errors_fixed || 0,
-              files_touched: active.filesTouched || [],
+              files_touched: trackedFiles,
             })
           : { rating: 'partly', rating_source: 'auto', reason: 'Ended by Autopilot' };
 
@@ -172,8 +206,10 @@ function createAutopilotRunner({
             rating: autoDecision.rating,
             rating_source: autoDecision.rating_source,
             summary: `Autopilot (${reason}): ${autoDecision.reason}`,
+            output: `Autopilot (${reason}): ${autoDecision.reason}`,
             capture_source: 'autopilot',
           });
+          savedFilesInSession.clear();
           sessionsSinceCompound += 1;
         }
       }
@@ -215,6 +251,10 @@ function createAutopilotRunner({
       return;
     }
 
+    if (relPath) {
+      savedFilesInSession.add(relPath);
+    }
+
     scheduleIdleCheck();
 
     if (!trigger.shouldAutoStart) {
@@ -234,6 +274,7 @@ function createAutopilotRunner({
         if (typeof sessionManager?.startSession === 'function') {
           await sessionManager.startSession({
             prompt: `Autopilot coding session on ${relPath}`,
+            activeFile: doc.uri.fsPath,
             capture_source: 'autopilot',
           });
           lastRunSummary = `Auto-started session on save (${relPath})`;

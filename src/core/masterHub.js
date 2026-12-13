@@ -14,6 +14,7 @@ const { analyzeProjectGaps, formatMistakeLabMarkdown } = require('./gapAnalyzer'
 const { formatGraphReportMarkdown } = require('./graphBuilder');
 const { withWriteLock } = require('./lock');
 const { assertPathInsideDir } = require('./media');
+const { analyzeProjectJourney, formatProjectJourneyMarkdown } = require('./projectJourney');
 const { formatProjectXRayMarkdown } = require('./projectScanner');
 const { createRedactor } = require('./redactor');
 const { createClock } = require('./time');
@@ -167,6 +168,8 @@ async function syncMasterHub({
   organizedChats = null,
   gapReport = null,
   behaviorProfile = null,
+  projectJourney = null,
+  savedReportsIndex = null,
   clock = createClock(),
   redactor = null,
   lockOptions = {},
@@ -240,6 +243,16 @@ async function syncMasterHub({
       graph: safeGraph,
       config,
     });
+  const resolvedJourney =
+    projectJourney ||
+    analyzeProjectJourney({
+      workspaceFiles: Array.isArray(projectXray?.scannedFiles) ? projectXray.scannedFiles : [],
+      gitSummary: projectXray?.gitHistory || null,
+      entries: resolvedEntries,
+      analysis: effectiveAnalysis,
+      projectXray,
+      clock,
+    });
 
   const rawXrayMd = formatProjectXRayMarkdown(projectXray);
   const rawGraphMd = formatGraphReportMarkdown(safeGraph);
@@ -253,6 +266,7 @@ async function syncMasterHub({
   const rawOrganizedMd = formatOrganizedThreadsMarkdown(resolvedOrganized);
   const rawMistakesMd = formatMistakeLabMarkdown(resolvedGaps);
   const rawBehaviorMd = formatBehaviorProfileMarkdown(resolvedBehavior);
+  const rawJourneyMd = formatProjectJourneyMarkdown(resolvedJourney);
   const rawGraphJson = `${JSON.stringify(safeGraph, null, 2)}\n`;
 
   // Fail-closed redaction BEFORE HTML CSP hashing or acquiring any disk write lock
@@ -265,6 +279,7 @@ async function syncMasterHub({
   let cleanOrganizedMd;
   let cleanMistakesMd;
   let cleanBehaviorMd;
+  let cleanJourneyMd;
   let cleanGraphJson;
   let cleanHtml;
 
@@ -276,6 +291,7 @@ async function syncMasterHub({
     cleanOrganizedMd = (await activeRedactor.redactText(rawOrganizedMd)).text;
     cleanMistakesMd = (await activeRedactor.redactText(rawMistakesMd)).text;
     cleanBehaviorMd = (await activeRedactor.redactText(rawBehaviorMd)).text;
+    cleanJourneyMd = (await activeRedactor.redactText(rawJourneyMd)).text;
     cleanGraphJson = (await activeRedactor.redactText(rawGraphJson)).text;
 
     const redactedGraphObj = JSON.parse(cleanGraphJson);
@@ -319,6 +335,12 @@ async function syncMasterHub({
     const redactedBehaviorObj = JSON.parse(
       (await activeRedactor.redactText(JSON.stringify(resolvedBehavior))).text
     );
+    const redactedJourneyObj = JSON.parse(
+      (await activeRedactor.redactText(JSON.stringify(resolvedJourney))).text
+    );
+    const redactedReportsIndexObj = savedReportsIndex
+      ? JSON.parse((await activeRedactor.redactText(JSON.stringify(savedReportsIndex))).text)
+      : null;
 
     const rawHtml = buildStandaloneDashboardHtml({
       analysis: effectiveAnalysis,
@@ -336,6 +358,8 @@ async function syncMasterHub({
       organizedChats: redactedOrganizedObj,
       gapReport: redactedGapsObj,
       behaviorProfile: redactedBehaviorObj,
+      projectJourney: redactedJourneyObj,
+      savedReportsIndex: redactedReportsIndexObj,
       autopilotStatus,
       autopilotProfile,
     });
@@ -386,6 +410,11 @@ async function syncMasterHub({
       path: assertPathInsideDir(dataTargetDir, path.join(dataTargetDir, '05-Behavior-Habits.md')),
       name: '05-Behavior-Habits.md',
       content: cleanBehaviorMd,
+    },
+    {
+      path: assertPathInsideDir(dataTargetDir, path.join(dataTargetDir, '06-Project-Journey.md')),
+      name: '06-Project-Journey.md',
+      content: cleanJourneyMd,
     },
     {
       path: htmlTargetPath,

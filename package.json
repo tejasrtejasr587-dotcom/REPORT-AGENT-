@@ -2,7 +2,7 @@
   "name": "vibelog",
   "displayName": "VibeLog",
   "description": "Local-first session telemetry, redaction, analytics, and retrospective coach for VS Code and Antigravity IDE.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "vibelog-local",
   "license": "MIT",
   "engines": {
@@ -133,8 +133,41 @@
       {
         "command": "vibelog.exportPptx",
         "title": "VibeLog: Export PowerPoint (.pptx)"
+      },
+      {
+        "command": "vibelog.toggleOnlineMode",
+        "title": "VibeLog: Toggle Online / Offline Mode"
+      },
+      {
+        "command": "vibelog.openProjectJourney",
+        "title": "VibeLog: Open Project Focus & Journey"
+      },
+      {
+        "command": "vibelog.openReportsFolder",
+        "title": "VibeLog: Open Visible Reports Folder"
+      },
+      {
+        "command": "vibelog.chooseReportsFolder",
+        "title": "VibeLog: Choose Visible Reports Folder"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "vibelog-sidebar",
+          "title": "VibeLog",
+          "icon": "media/vibelog-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "vibelog-sidebar": [
+        {
+          "id": "vibelog.sidebarView",
+          "name": "VibeLog Hub"
+        }
+      ]
+    },
     "keybindings": [
       {
         "command": "vibelog.start",
@@ -464,6 +497,18 @@
           "default": false,
           "scope": "application",
           "description": "Allow hands-free VibeLog Autopilot to run configured pipeline stages on saved edits, idle timeouts, and Git commits in trusted workspaces. User/application scope only."
+        },
+        "vibelog.reports.visibleDir": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Absolute local directory where human-readable copies of exported VibeLog reports (.pptx, Markdown, HTML) are saved. Defaults to ~/Desktop/VibeLog-Reports. User/application scope only."
+        },
+        "vibelog.reports.autoOpenToast": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Offer quick Open File and Open Reports Folder buttons after exporting reports. User/application scope only."
         }
       }
     }

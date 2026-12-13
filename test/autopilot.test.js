@@ -6,11 +6,13 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const {
+  DEFAULT_IGNORE_GLOBS,
   evaluateAutoTriggers,
   executeAutopilotOrder,
   inferAutoRating,
   loadAutopilotProfile,
   saveAutopilotProfile,
+  shouldSkipEmptyAutopilotSession,
   validateAutopilotProfile,
 } = require('../src/core/autopilot');
 const { resolveConfig } = require('../src/core/config');
@@ -140,4 +142,36 @@ test('vibelog.autopilot.enabled enforces application scope in package.json and c
   assert.equal(res.config.autopilot.enabled, false);
   assert.deepEqual(res.config.autopilot.stages, ['capture', 'coach']);
   assert.ok(res.warnings.some((w) => w.includes('autopilot.enabled')));
+});
+
+test('DEFAULT_IGNORE_GLOBS ignores binary/vsix artifacts and shouldSkipEmptyAutopilotSession skips noise', () => {
+  const profile = {
+    order: ['capture'],
+    rules: { autoStartOnSave: true, ignoreGlobs: DEFAULT_IGNORE_GLOBS },
+  };
+  const vsixSave = evaluateAutoTriggers({ profile, filePath: 'vibelog-0.7.0.vsix', eventKind: 'save' });
+  assert.equal(vsixSave.shouldIgnore, true);
+  assert.equal(vsixSave.shouldAutoStart, false);
+
+  assert.equal(
+    shouldSkipEmptyAutopilotSession({
+      prompt: 'Autopilot automated session (idle timeout)',
+      filesTouched: ['vibelog-0.2.0.vsix', '.vibelog/telemetry.jsonl'],
+      linesAdded: 0,
+      linesRemoved: 0,
+      errorsFixed: 0,
+      errorsAdded: 0,
+    }),
+    true
+  );
+
+  assert.equal(
+    shouldSkipEmptyAutopilotSession({
+      prompt: '',
+      filesTouched: ['src/core/telemetry.js'],
+      linesAdded: 10,
+      linesRemoved: 2,
+    }),
+    false
+  );
 });

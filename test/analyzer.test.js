@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   analyzeEntries,
+  classifySessionFailure,
   jaccardSimilarity,
   scoreEntry,
   tokenizeForRetry,
@@ -283,4 +284,43 @@ test('seeded 30-entry / 14-day dataset verifies empty-day gaps, LESSONS.md corre
   const manualOverallMean =
     analysis.entries.reduce((sum, e) => sum + e.score, 0) / analysis.entries.length;
   assert.ok(Math.abs(analysis.summary.overallMeanScore - manualOverallMean) < 1e-9);
+});
+
+test('classifySessionFailure maps Git TLS/test/syntax/runtime errors out of Uncategorized in Pareto', () => {
+  assert.equal(
+    classifySessionFailure({
+      output: 'schannel: SEC_E_UNTRUSTED_ROOT while pushing to origin',
+    }).code,
+    'GIT_TLS_OR_PUSH'
+  );
+  assert.equal(classifySessionFailure({ summary: 'npm test failed: 2 failed' }).code, 'TEST_FAILURE');
+  assert.equal(classifySessionFailure({ output: 'SyntaxError: Unexpected token' }).code, 'BUILD_OR_SYNTAX');
+  assert.equal(classifySessionFailure({ output: 'EPERM: operation not permitted' }).code, 'RUNTIME_OR_PERMISSION');
+
+  const analysis = analyzeEntries(
+    [
+      {
+        entry_id: 'f-git',
+        timestamp: '2026-12-12T10:00:00+05:30',
+        prompt: 'Push changes cleanly to origin main',
+        rating: 'failed',
+        output: 'fatal: schannel: SEC_E_UNTRUSTED_ROOT',
+        diagnostics: { errors_fixed: 0, errors_added: 0, error_codes_added: [] },
+        tags: [],
+      },
+      {
+        entry_id: 'f-plain',
+        timestamp: '2026-12-12T11:00:00+05:30',
+        prompt: 'Another attempt with generic result',
+        rating: 'failed',
+        output: '',
+        diagnostics: { errors_fixed: 0, errors_added: 0, error_codes_added: [] },
+        tags: [],
+      },
+    ],
+    DEFAULT_CONFIG
+  );
+  const categories = analysis.pareto.items.map((x) => x.category);
+  assert.ok(categories.includes('GIT_TLS_OR_PUSH'));
+  assert.ok(categories.includes('Uncategorized'));
 });

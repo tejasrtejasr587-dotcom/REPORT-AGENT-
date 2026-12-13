@@ -303,7 +303,7 @@ test('Wave 4 manifest, .vscodeignore, zero runtime deps, core isolation, and jar
   const rootDir = path.join(__dirname, '..');
   const pkg = JSON.parse(await fs.readFile(path.join(rootDir, 'package.json'), 'utf8'));
 
-  assert.equal(pkg.version, '0.6.0');
+  assert.equal(pkg.version, '0.7.0');
   assert.deepEqual(pkg.dependencies, {});
   assert.deepEqual(pkg.devDependencies, {});
   assert.equal(pkg.capabilities.untrustedWorkspaces.supported, 'limited');
@@ -313,6 +313,9 @@ test('Wave 4 manifest, .vscodeignore, zero runtime deps, core isolation, and jar
   assert.equal(props['vibelog.capture.autoCaptureEnabled'].scope, 'application');
   assert.equal(props['vibelog.autopilot.enabled'].scope, 'application');
   assert.equal(props['vibelog.autopilot.enabled'].default, false);
+  assert.equal(props['vibelog.reports.visibleDir'].scope, 'application');
+  assert.equal(props['vibelog.reports.autoOpenToast'].scope, 'application');
+  assert.equal(props['vibelog.reports.autoOpenToast'].default, true);
   assert.equal(props['vibelog.online.enabled'].scope, 'application');
   assert.equal(props['vibelog.online.enabled'].default, false);
   assert.equal(props['vibelog.online.allowPluginLookup'].scope, 'application');
@@ -324,12 +327,18 @@ test('Wave 4 manifest, .vscodeignore, zero runtime deps, core isolation, and jar
   assert.deepEqual(props['vibelog.ux.idlePromptMinutes'].maximum, 120);
   assert.deepEqual(props['vibelog.ux.hudEnabled'].default, true);
 
+  assert.ok(pkg.contributes.viewsContainers?.activitybar?.some((v) => v.id === 'vibelog-sidebar'));
+  assert.ok(pkg.contributes.views?.['vibelog-sidebar']?.some((v) => v.id === 'vibelog.sidebarView'));
   assert.ok(pkg.contributes.keybindings.some((k) => k.command === 'vibelog.start' && k.key === 'ctrl+alt+v'));
   assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.openPromptBar'));
   assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.openMistakeLab'));
   assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.importChatHistory'));
   assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.copyReport'));
   assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.exportPptx'));
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.toggleOnlineMode'));
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.openProjectJourney'));
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.openReportsFolder'));
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'vibelog.chooseReportsFolder'));
   assert.equal(pkg.contributes.keybindings.some((k) => k.key === 'ctrl+shift+v'), false);
 
   const vscodeignore = await fs.readFile(path.join(rootDir, '.vscodeignore'), 'utf8');
@@ -816,7 +825,10 @@ test('v0.6.0 Host E2E: Mistake Lab, Multi-Chat Import, Edit Expected, Copy Repor
   };
 
   try {
-    host.activate(context, { globalStoreDir: path.join(ws, '.global-v06-test') });
+    host.activate(context, {
+      globalStoreDir: path.join(ws, '.global-v06-test'),
+      visibleReportsDir: path.join(ws, '.reports-v06-test'),
+    });
     await new Promise((r) => setTimeout(r, 30));
 
     // 1. Open Mistake Lab tab
@@ -906,6 +918,282 @@ test('v0.6.0 Host E2E: Mistake Lab, Multi-Chat Import, Edit Expected, Copy Repor
     assert.equal(blockedPptx.ok, false);
   } finally {
     await host.deactivate();
+    await removeTempDir(ws);
+  }
+});
+
+test('v0.7.0 Host E2E: Sidebar TreeView, MCP Live Enrichment Bridge, Online Toggle, GOAL.md, Visible Reports Hub, and VSIX Noise Filter', async () => {
+  const { execFileSync } = require('node:child_process');
+  const { createRedactor } = require('../src/core/redactor');
+  const { buildPluginIntelligenceReport } = require('../src/core/pluginAnalyzer');
+  const { appendEntry, readEntries: readTel } = require('../src/core/telemetry');
+  const { saveAutopilotProfile } = require('../src/core/autopilot');
+
+  const ws = await createTempWorkspace('vibelog-v07-e2e-');
+  const visibleReportsDir = path.join(ws, '.visible-reports-hub');
+  const outsideFile = path.join(path.dirname(ws), `outside-v07-${Date.now()}.txt`);
+  await fs.writeFile(outsideFile, 'forbidden', 'utf8');
+
+  // Set up real local Git repo with 1 commit and a stray .vsix clutter file + edited source file
+  execFileSync('git', ['init'], { cwd: ws, windowsHide: true });
+  execFileSync('git', ['config', 'user.email', 'dev@vibelog.local'], { cwd: ws, windowsHide: true });
+  execFileSync('git', ['config', 'user.name', 'VibeLog Dev'], { cwd: ws, windowsHide: true });
+  await fs.mkdir(path.join(ws, 'src'), { recursive: true });
+  await fs.writeFile(path.join(ws, 'package.json'), JSON.stringify({ name: 'v07-demo', version: '0.7.0', main: 'src/app.js' }), 'utf8');
+  await fs.writeFile(path.join(ws, 'src', 'app.js'), 'const x = 1;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: ws, windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'Genesis v0.7 commit'], { cwd: ws, windowsHide: true });
+  await fs.writeFile(path.join(ws, 'src', 'app.js'), 'const x = 2;\n', 'utf8');
+  await fs.writeFile(path.join(ws, 'vibelog-0.2.0.vsix'), 'binary-clutter', 'utf8');
+
+  // Pre-seed one unenriched MCP entry lacking plugins/diagnostics/files
+  const preRedactor = createRedactor();
+  try {
+    await appendEntry(
+      ws,
+      {
+        entry_id: 'mcp-unenriched-1',
+        event_type: 'session_end',
+        capture_source: 'mcp',
+        prompt: 'Update src/app.js and capture live plugins',
+        output: 'Completed edit via MCP',
+        rating: 'worked',
+        score: 80,
+      },
+      { redactor: preRedactor }
+    );
+  } finally {
+    await preRedactor.dispose();
+  }
+
+  // Configure autopilot profile upfront so save events can test empty/vsix noise guard
+  const globalStoreDir = path.join(ws, '.global-v07-store');
+  await saveAutopilotProfile(
+    {
+      configured: true,
+      order: ['capture', 'redact', 'analyze'],
+      rules: { autoStartOnSave: true, idleTimeoutMinutes: 10, autoEndOnCommit: true, autoRateWhenSilent: true },
+    },
+    { profilePath: path.join(globalStoreDir, 'autopilot-profile.json') }
+  );
+
+  const baseMock = createFullExtensionHostMockVscode(ws);
+  const globalSettingsStore = new Map([['autopilot.enabled', true]]);
+  const treeProviders = new Map();
+  const openedExternal = [];
+  const executedCommands = [];
+  const createdPanels = [];
+  const postedMessages = [];
+  const webviewListeners = [];
+  const notifications = [];
+  const saveListeners = [];
+  const activePlugins = [
+    {
+      id: 'dbaeumer.vscode-eslint',
+      isActive: true,
+      packageJSON: {
+        displayName: 'ESLint',
+        version: '3.0.10',
+        publisher: 'dbaeumer',
+        categories: ['Linters'],
+        contributes: { problemMatchers: [{ name: '$eslint-stylish' }] },
+      },
+    },
+  ];
+
+  const mockVscode = {
+    ...baseMock,
+    ConfigurationTarget: { Global: 1, Workspace: 2 },
+    ViewColumn: { One: 1 },
+    Uri: { file: (fsPath) => ({ fsPath, toString: () => `file://${fsPath}` }) },
+    TreeItem: class TreeItem {
+      constructor(label, collapsibleState) {
+        this.label = label;
+        this.collapsibleState = collapsibleState;
+      }
+    },
+    TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+    ThemeIcon: class ThemeIcon {
+      constructor(id) {
+        this.id = id;
+      }
+    },
+    EventEmitter: class EventEmitter {
+      constructor() {
+        this._listeners = new Set();
+        this.event = (fn) => {
+          this._listeners.add(fn);
+          return { dispose: () => this._listeners.delete(fn) };
+        };
+      }
+      fire(v) {
+        for (const fn of this._listeners) fn(v);
+      }
+      dispose() {
+        this._listeners.clear();
+      }
+    },
+    extensions: { all: activePlugins },
+    languages: {
+      getDiagnostics: () => [
+        [
+          { fsPath: path.join(ws, 'src', 'app.js') },
+          [{ severity: 0, source: 'eslint', code: 'no-unused-vars', message: 'Unused var' }],
+        ],
+      ],
+    },
+    env: {
+      appName: 'Antigravity',
+      async openExternal(uri) {
+        openedExternal.push(uri.fsPath);
+        return true;
+      },
+    },
+    commands: {
+      registerCommand: baseMock.commands.registerCommand,
+      async executeCommand(cmd, ...args) {
+        executedCommands.push({ cmd, args });
+      },
+    },
+    workspace: {
+      ...baseMock.workspace,
+      onDidSaveTextDocument: (fn) => {
+        saveListeners.push(fn);
+        return { dispose: () => {} };
+      },
+      getConfiguration() {
+        return {
+          inspect(key) {
+            return { globalValue: globalSettingsStore.get(key) };
+          },
+          async update(key, value) {
+            globalSettingsStore.set(key, value);
+          },
+        };
+      },
+    },
+    window: {
+      ...baseMock.window,
+      registerTreeDataProvider(viewId, provider) {
+        treeProviders.set(viewId, provider);
+        return { dispose: () => {} };
+      },
+      async showInformationMessage(msg, ...rest) {
+        notifications.push({ msg, rest });
+        if (msg.includes('Welcome to VibeLog')) return 'Skip Setup';
+        if (msg.includes('create VIBELOG.html')) return 'Allow (Recommended)';
+        return undefined;
+      },
+      createWebviewPanel(_id, title) {
+        const panel = {
+          title,
+          webview: {
+            cspSource: 'vscode-webview:',
+            html: '',
+            asWebviewUri: (uri) => uri,
+            postMessage: async (m) => {
+              postedMessages.push(m);
+              return true;
+            },
+            onDidReceiveMessage: (fn) => {
+              webviewListeners.push(fn);
+              return { dispose: () => {} };
+            },
+          },
+          reveal() {},
+          onDidDispose() {},
+          dispose() {},
+        };
+        createdPanels.push(panel);
+        return panel;
+      },
+    },
+  };
+
+  const host = loadHost(mockVscode);
+  const context = {
+    workspaceState: createMemento(),
+    globalState: createMemento(),
+    subscriptions: [],
+  };
+
+  try {
+    host.activate(context, { globalStoreDir, visibleReportsDir });
+
+    // 1. Live Enrichment Bridge enriches the pre-existing MCP entry automatically on startup!
+    let enrichedEntries = [];
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      enrichedEntries = await readTel(ws);
+      if (enrichedEntries[0]?.git?.branch && enrichedEntries[0]?.plugins?.active_plugins?.length) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(enrichedEntries.length, 1);
+    assert.equal(enrichedEntries[0].prompt, 'Update src/app.js and capture live plugins');
+    assert.equal(enrichedEntries[0].score, 80); // Score preserved on worked entry
+    assert.ok(enrichedEntries[0].git.branch, `Expected branch; logs=${mockVscode.outputLines.join(' | ')}`);
+    assert.ok(enrichedEntries[0].git.files_touched.includes('src/app.js'));
+    assert.ok(enrichedEntries[0].plugins.active_plugins.includes('dbaeumer.vscode-eslint'));
+    const plugReport = buildPluginIntelligenceReport({
+      installedPlugins: [{ id: 'dbaeumer.vscode-eslint', displayName: 'ESLint', version: '3.0.10', isActive: true }],
+      entries: enrichedEntries,
+    });
+    assert.equal(plugReport.plugins[0].sessionsActiveCount, 1);
+
+    // 2. Sidebar Activity Bar TreeView registered & populated
+    const sidebar = treeProviders.get('vibelog.sidebarView');
+    assert.ok(sidebar, 'Missing Activity Bar sidebar provider');
+    const rootSections = await sidebar.getChildren();
+    assert.equal(rootSections.length, 3);
+    const quickItems = await sidebar.getChildren(rootSections[0]);
+    assert.ok(quickItems.some((it) => it.label.includes('Mode: Offline Local')));
+
+    // 3. Toggle Online/Offline via command & webview pill
+    await mockVscode.registeredCommands.get('vibelog.toggleOnlineMode')();
+    assert.equal(globalSettingsStore.get('online.enabled'), true);
+    const quickItemsOnline = await sidebar.getChildren(rootSections[0]);
+    assert.ok(quickItemsOnline.some((it) => it.label.includes('Mode: Online Enhanced')));
+
+    // 4. Open Dashboard -> Project Focus & Journey tab -> Save End-Product Goal
+    await mockVscode.registeredCommands.get('vibelog.start')();
+    assert.equal(createdPanels.length, 1);
+    assert.ok(createdPanels[0].webview.html.includes('id="tab-btn-journey"'));
+    assert.ok(createdPanels[0].webview.html.includes('vibelog-0.2.0.vsix'));
+
+    await webviewListeners[0]({
+      type: 'saveProjectGoal',
+      goalText: 'Deliver offline-first analytics hub with secret sk-proj-1234567890abcdef123456 redacted',
+    });
+    const goalTextDisk = await fs.readFile(path.join(ws, '.vibelog', 'GOAL.md'), 'utf8');
+    assert.equal(goalTextDisk.includes('sk-proj-'), false);
+    assert.ok(goalTextDisk.includes('Deliver offline-first analytics hub'));
+
+    // 5. Export PPTX -> mirrors into Visible Reports Hub, appears in Sidebar & fires Open File / Folder toast
+    const pptxRes = await mockVscode.registeredCommands.get('vibelog.exportPptx')();
+    assert.ok(pptxRes && pptxRes.visibleReportPath);
+    assert.ok(await fs.stat(pptxRes.visibleReportPath));
+    const reportNodes = await sidebar.getChildren(rootSections[2]);
+    assert.ok(reportNodes.some((n) => n.label.endsWith('_Deck.pptx')));
+    assert.ok(notifications.some((n) => n.msg.includes('Saved') && n.rest.includes('Open File')));
+
+    // Opening a valid saved report works; opening a path outside Visible Hub / .vibelog is blocked
+    await mockVscode.registeredCommands.get('vibelog.openSavedReport')(pptxRes.visibleReportPath);
+    assert.equal(openedExternal[openedExternal.length - 1], pptxRes.visibleReportPath);
+    await webviewListeners[0]({ type: 'openReportFile', filePath: outsideFile });
+    assert.equal(openedExternal.includes(outsideFile), false);
+
+    // 6. Autopilot ignores binary .vsix save cleanly without starting an empty session
+    for (const fn of saveListeners) {
+      await fn({ uri: { fsPath: path.join(ws, 'vibelog-0.2.0.vsix') } });
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    const afterVsixEntries = await readTel(ws);
+    assert.equal(afterVsixEntries.length, 1); // No new empty/vsix entry created!
+  } finally {
+    await host.deactivate();
+    await fs.unlink(outsideFile).catch(() => {});
     await removeTempDir(ws);
   }
 });

@@ -7,6 +7,7 @@ const path = require('node:path');
 const { createRedactor } = require('../src/core/redactor');
 const {
   appendAttachmentUpdate,
+  appendEnrichmentUpdate,
   appendEntry,
   appendRatingUpdate,
   getTelemetryPaths,
@@ -283,6 +284,85 @@ test('malformed/truncated JSONL lines log a warning and are skipped without cras
       entries.map((e) => e.entry_id),
       ['good-1', 'good-2']
     );
+  } finally {
+    await redactor.dispose();
+    await removeTempDir(ws);
+  }
+});
+
+test('appendEnrichmentUpdate merges git, diagnostics, and active_plugins without overwriting prompt/rating and skips duplicate writes', async () => {
+  const ws = await createTempWorkspace();
+  const redactor = createRedactor();
+  const clock = createFixedClock('2026-12-13T11:00:00+05:30', 30_000);
+  try {
+    await appendEntry(
+      ws,
+      {
+        entry_id: 'mcp-1',
+        event_type: 'session_end',
+        capture_source: 'mcp',
+        prompt: 'Audit git branch and fix plugin stats',
+        output: 'Logged via MCP tool',
+        rating: 'worked',
+        score: 82,
+      },
+      { redactor, clock }
+    );
+
+    const delta = await appendEnrichmentUpdate(
+      ws,
+      'mcp-1',
+      {
+        active_file: 'src/core/telemetry.js',
+        language: 'javascript',
+        git: {
+          branch: 'main',
+          files_touched: ['src/core/telemetry.js', 'src/core/pluginAnalyzer.js'],
+          lines_added: 24,
+          lines_removed: 4,
+        },
+        diagnostics: {
+          before: [{ relativePath: 'src/core/telemetry.js', code: 'E1', severity: 0, source: 'eslint', message: 'Leak sk-proj-1234567890abcdef123456' }],
+          after: [],
+          errors_fixed: 1,
+          errors_added: 0,
+          error_codes_added: [],
+          diagnostic_sources_fixed: { eslint: 1 },
+          diagnostic_sources_added: {},
+        },
+        plugins: {
+          active_plugins: ['dbaeumer.vscode-eslint', 'eamodio.gitlens'],
+        },
+      },
+      { redactor, clock }
+    );
+    assert.equal(delta.event_type, 'enrichment');
+    assert.equal(delta.diagnostics.before[0].message.includes('sk-proj-'), false);
+
+    // Duplicate enrichment without force is skipped cleanly
+    const second = await appendEnrichmentUpdate(
+      ws,
+      'mcp-1',
+      { git: { branch: 'other' } },
+      { redactor, clock }
+    );
+    assert.equal(second.skipped, true);
+    assert.equal(second.reason, 'already_enriched');
+
+    const entries = await readEntries(ws);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].prompt, 'Audit git branch and fix plugin stats');
+    assert.equal(entries[0].rating, 'worked');
+    assert.equal(entries[0].score, 82);
+    assert.equal(entries[0].active_file, 'src/core/telemetry.js');
+    assert.equal(entries[0].git.branch, 'main');
+    assert.deepEqual(entries[0].git.files_touched, ['src/core/telemetry.js', 'src/core/pluginAnalyzer.js']);
+    assert.deepEqual(entries[0].diagnostics.diagnostic_sources_fixed, { eslint: 1 });
+    assert.ok(entries[0].plugins.activated_in_session.includes('dbaeumer.vscode-eslint'));
+    assert.ok(entries[0].plugins.active_plugins.includes('eamodio.gitlens'));
+
+    const rawRecords = await readRawTelemetryRecords(getTelemetryPaths(ws).telemetryPath);
+    assert.equal(rawRecords.length, 2);
   } finally {
     await redactor.dispose();
     await removeTempDir(ws);

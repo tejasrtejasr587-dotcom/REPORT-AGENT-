@@ -263,3 +263,34 @@ test('diagnostics & telemetry preserve diagnostic.source attribution and plugin 
     await removeTempDir(ws);
   }
 });
+
+test('pluginAnalyzer counts entries carrying plugins.active_plugins from host MCP enrichment', () => {
+  const report = buildPluginIntelligenceReport({
+    installedPlugins: [
+      {
+        id: 'saoudrizwan.claude-dev',
+        displayName: 'Cline',
+        version: '3.0.0',
+        publisher: 'saoudrizwan',
+        isActive: true,
+        categories: ['AI'],
+      },
+    ],
+    entries: [
+      {
+        entry_id: 'mcp-enr-1',
+        rating: 'worked',
+        score: 88,
+        plugins: {
+          active_at_start: [],
+          active_at_end: [],
+          activated_in_session: [],
+          active_plugins: ['saoudrizwan.claude-dev'],
+        },
+      },
+    ],
+  });
+  assert.equal(report.plugins.length, 1);
+  assert.equal(report.plugins[0].sessionsActiveCount, 1);
+  assert.equal(report.plugins[0].avgScoreWhenActive, 88);
+});

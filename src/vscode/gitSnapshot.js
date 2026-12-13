@@ -13,6 +13,40 @@ const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 3000;
 const GIT_MAX_BUFFER = 1024 * 1024;
 
+function parseBranchForEachRef(stdout) {
+  if (typeof stdout !== 'string' || !stdout.trim()) {
+    return [];
+  }
+  const out = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine.trim()) continue;
+    const parts = rawLine.split('\t');
+    const name = (parts[0] || '').trim();
+    if (!name) continue;
+    const upstream = (parts[1] || '').trim() || null;
+    const trackText = (parts[2] || '').trim();
+    const isCurrent = parts[3] === '*';
+    const lastCommitDate = (parts[4] || '').trim() || null;
+    const lastCommitSubject = (parts.slice(5).join('\t') || '').trim() || null;
+    let ahead = 0;
+    let behind = 0;
+    const aM = /ahead\s+(\d+)/i.exec(trackText);
+    const bM = /behind\s+(\d+)/i.exec(trackText);
+    if (aM) ahead = Number.parseInt(aM[1], 10) || 0;
+    if (bM) behind = Number.parseInt(bM[1], 10) || 0;
+    out.push({
+      name,
+      isCurrent,
+      upstream,
+      ahead,
+      behind,
+      lastCommitDate,
+      lastCommitSubject,
+    });
+  }
+  return out;
+}
+
 async function runGit(args, cwd, gitBin = 'git') {
   try {
     const { stdout } = await execFileAsync(gitBin, args, {
@@ -185,10 +219,111 @@ async function collectGitHistoryLog(workspaceRoot, options = {}) {
   return logRes.ok ? logRes.stdout : '';
 }
 
+/**
+ * Safely collects full branch list, ahead/behind sync tracking, genesis commit,
+ * total commit count, and recent commit summaries for Project Journey analysis.
+ * Bounded at 3s timeout; degrades cleanly on non-git folders or unborn HEAD.
+ */
+async function collectGitJourneySnapshot(workspaceRoot, options = {}) {
+  const gitBin = options.gitBin || 'git';
+  if (!workspaceRoot || options.isTrusted === false) {
+    return {
+      available: false,
+      currentBranch: null,
+      totalCommits: 0,
+      genesisCommit: null,
+      branches: [],
+      recentCommits: [],
+    };
+  }
+
+  const repo = await detectBranchAndRepo(workspaceRoot, gitBin);
+  if (!repo.isRepo) {
+    return {
+      available: false,
+      currentBranch: null,
+      totalCommits: 0,
+      genesisCommit: null,
+      branches: [],
+      recentCommits: [],
+    };
+  }
+
+  const [refsRes, countRes, genesisRes, recentRes] = await Promise.all([
+    runGit(
+      [
+        'for-each-ref',
+        '--format=%(refname:short)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(HEAD)%09%(committerdate:iso-strict)%09%(subject)',
+        'refs/heads',
+      ],
+      workspaceRoot,
+      gitBin
+    ),
+    runGit(['rev-list', '--count', 'HEAD'], workspaceRoot, gitBin),
+    runGit(
+      ['log', '--reverse', '-n', '1', '--date=iso-strict', '--format=%H%x09%aI%x09%s', 'HEAD'],
+      workspaceRoot,
+      gitBin
+    ),
+    runGit(['log', '-n', '20', '--date=iso-strict', '--format=%h%x09%aI%x09%s', 'HEAD'], workspaceRoot, gitBin),
+  ]);
+
+  let branches = refsRes.ok ? parseBranchForEachRef(refsRes.stdout) : [];
+  if (branches.length === 0 && repo.branch) {
+    branches = [
+      {
+        name: repo.branch,
+        isCurrent: true,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        lastCommitDate: null,
+        lastCommitSubject: null,
+      },
+    ];
+  }
+
+  const totalCommits = countRes.ok ? Number.parseInt(countRes.stdout.trim(), 10) || 0 : 0;
+
+  let genesisCommit = null;
+  if (genesisRes.ok && genesisRes.stdout.trim()) {
+    const firstLine = genesisRes.stdout.trim().split(/\r?\n/)[0];
+    const parts = firstLine.split('\t');
+    genesisCommit = {
+      hash: (parts[0] || '').trim() || null,
+      date: (parts[1] || '').trim() || null,
+      message: (parts.slice(2).join('\t') || '').trim() || null,
+    };
+  }
+
+  const recentCommits = [];
+  if (recentRes.ok && recentRes.stdout.trim()) {
+    for (const line of recentRes.stdout.trim().split(/\r?\n/)) {
+      const parts = line.split('\t');
+      if (!parts[0]) continue;
+      recentCommits.push({
+        hash: parts[0].trim(),
+        date: (parts[1] || '').trim() || null,
+        message: (parts.slice(2).join('\t') || '').trim(),
+      });
+    }
+  }
+
+  return {
+    available: true,
+    currentBranch: repo.branch,
+    totalCommits,
+    genesisCommit,
+    branches,
+    recentCommits,
+  };
+}
+
 module.exports = {
   captureGitEnd,
   captureGitStart,
   collectGitHistoryLog,
+  collectGitJourneySnapshot,
   detectBranchAndRepo,
   runGit,
 };

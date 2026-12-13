@@ -40,6 +40,7 @@ const VALID_EVENT_TYPES = new Set([
   'attachment',
   'note',
   'expected_outcome',
+  'enrichment',
   'migration',
 ]);
 const VALID_IDES = new Set(['vscode', 'antigravity']);
@@ -243,11 +244,57 @@ function normalizeDiagnostics(diagnostics) {
 
 function normalizePluginsSnapshot(plugins) {
   const p = plugins && typeof plugins === 'object' ? plugins : {};
-  return {
+  const out = {
     active_at_start: normalizeStringArray(p.active_at_start),
     active_at_end: normalizeStringArray(p.active_at_end),
     activated_in_session: normalizeStringArray(p.activated_in_session),
   };
+  const activePlugins = normalizeStringArray(p.active_plugins);
+  if (activePlugins.length > 0) {
+    out.active_plugins = activePlugins;
+  }
+  return out;
+}
+
+function mergeGitSnapshot(current, incoming) {
+  const cur = normalizeGit(current);
+  const next = normalizeGit(incoming);
+  return {
+    branch: next.branch ?? cur.branch,
+    head_before: next.head_before ?? cur.head_before,
+    head_after: next.head_after ?? cur.head_after,
+    dirty_baseline: next.dirty_baseline ?? cur.dirty_baseline,
+    untracked_before: next.untracked_before.length > 0 ? next.untracked_before : cur.untracked_before,
+    untracked_after: next.untracked_after.length > 0 ? next.untracked_after : cur.untracked_after,
+    files_touched: next.files_touched.length > 0 ? next.files_touched : cur.files_touched,
+    lines_added: next.lines_added ?? cur.lines_added,
+    lines_removed: next.lines_removed ?? cur.lines_removed,
+  };
+}
+
+function mergePluginsSnapshot(current, incoming) {
+  const cur = normalizePluginsSnapshot(current);
+  const next = normalizePluginsSnapshot(incoming);
+  const incomingActive = next.active_plugins || [];
+  const merged = {
+    active_at_start: next.active_at_start.length > 0 ? next.active_at_start : cur.active_at_start,
+    active_at_end:
+      next.active_at_end.length > 0
+        ? normalizeStringArray([...cur.active_at_end, ...next.active_at_end])
+        : incomingActive.length > 0
+          ? normalizeStringArray([...cur.active_at_end, ...incomingActive])
+          : cur.active_at_end,
+    activated_in_session: normalizeStringArray([
+      ...(cur.activated_in_session || []),
+      ...next.activated_in_session,
+      ...incomingActive,
+    ]),
+  };
+  const combinedActive = normalizeStringArray([...(cur.active_plugins || []), ...incomingActive]);
+  if (combinedActive.length > 0) {
+    merged.active_plugins = combinedActive;
+  }
+  return merged;
 }
 
 function createEmptyEntry(entryId) {
@@ -458,7 +505,8 @@ function replayTelemetryRecords(records, options = {}) {
       raw.event_type === 'rating' ||
       raw.event_type === 'attachment' ||
       raw.event_type === 'note' ||
-      raw.event_type === 'expected_outcome';
+      raw.event_type === 'expected_outcome' ||
+      raw.event_type === 'enrichment';
     let entry = byId.get(raw.entry_id);
     const isNew = !entry;
 
@@ -517,29 +565,7 @@ function replayTelemetryRecords(records, options = {}) {
         entry.capture_source = raw.capture_source;
       }
       if (raw.git !== undefined && (isNew || raw.git !== null)) {
-        const nextGit = normalizeGit(raw.git);
-        entry.git = isNew
-          ? nextGit
-          : {
-              branch: nextGit.branch ?? entry.git.branch,
-              head_before: nextGit.head_before ?? entry.git.head_before,
-              head_after: nextGit.head_after ?? entry.git.head_after,
-              dirty_baseline: nextGit.dirty_baseline ?? entry.git.dirty_baseline,
-              untracked_before:
-                nextGit.untracked_before.length > 0
-                  ? nextGit.untracked_before
-                  : entry.git.untracked_before,
-              untracked_after:
-                nextGit.untracked_after.length > 0
-                  ? nextGit.untracked_after
-                  : entry.git.untracked_after,
-              files_touched:
-                nextGit.files_touched.length > 0
-                  ? nextGit.files_touched
-                  : entry.git.files_touched,
-              lines_added: nextGit.lines_added ?? entry.git.lines_added,
-              lines_removed: nextGit.lines_removed ?? entry.git.lines_removed,
-            };
+        entry.git = isNew ? normalizeGit(raw.git) : mergeGitSnapshot(entry.git, raw.git);
       }
       if (raw.diagnostics !== undefined && (isNew || raw.diagnostics !== null)) {
         const nextDiag = normalizeDiagnostics(raw.diagnostics);
@@ -562,23 +588,9 @@ function replayTelemetryRecords(records, options = {}) {
             };
       }
       if (raw.plugins !== undefined && (isNew || raw.plugins !== null)) {
-        const nextPlugins = normalizePluginsSnapshot(raw.plugins);
         entry.plugins = isNew
-          ? nextPlugins
-          : {
-              active_at_start:
-                nextPlugins.active_at_start.length > 0
-                  ? nextPlugins.active_at_start
-                  : entry.plugins.active_at_start,
-              active_at_end:
-                nextPlugins.active_at_end.length > 0
-                  ? nextPlugins.active_at_end
-                  : entry.plugins.active_at_end,
-              activated_in_session: normalizeStringArray([
-                ...(entry.plugins.activated_in_session || []),
-                ...nextPlugins.activated_in_session,
-              ]),
-            };
+          ? normalizePluginsSnapshot(raw.plugins)
+          : mergePluginsSnapshot(entry.plugins, raw.plugins);
       }
 
       if (raw.prompt !== undefined && (isNew || raw.prompt !== null)) {
@@ -609,7 +621,7 @@ function replayTelemetryRecords(records, options = {}) {
         entry.lesson_version = raw.lesson_version;
       }
     } else {
-      // Compact delta update: preserve original timestamp, prompt, output, git, diagnostics.
+      // Compact delta update: preserve original timestamp, prompt, output.
       entry.event_type = raw.event_type;
       if (raw.event_timestamp !== undefined) {
         entry.event_timestamp = raw.event_timestamp;
@@ -619,6 +631,43 @@ function replayTelemetryRecords(records, options = {}) {
         entry.updated_at = raw.timestamp;
       }
       if (raw.lesson_version !== undefined) entry.lesson_version = raw.lesson_version;
+
+      if (raw.event_type === 'enrichment') {
+        if (!entry.active_file && typeof raw.active_file === 'string' && raw.active_file.trim()) {
+          entry.active_file = raw.active_file.trim();
+        }
+        if (!entry.language && typeof raw.language === 'string' && raw.language.trim()) {
+          entry.language = raw.language.trim();
+        }
+        if (raw.git && typeof raw.git === 'object') {
+          entry.git = mergeGitSnapshot(entry.git, raw.git);
+        }
+        if (raw.diagnostics && typeof raw.diagnostics === 'object') {
+          const nextDiag = normalizeDiagnostics(raw.diagnostics);
+          const curDiag = entry.diagnostics;
+          entry.diagnostics = {
+            before: curDiag.before.length > 0 ? curDiag.before : nextDiag.before,
+            after: nextDiag.after.length > 0 ? nextDiag.after : curDiag.after,
+            errors_fixed: curDiag.errors_fixed > 0 ? curDiag.errors_fixed : nextDiag.errors_fixed,
+            errors_added: curDiag.errors_added > 0 ? curDiag.errors_added : nextDiag.errors_added,
+            error_codes_added:
+              curDiag.error_codes_added.length > 0
+                ? curDiag.error_codes_added
+                : nextDiag.error_codes_added,
+            diagnostic_sources_fixed:
+              Object.keys(curDiag.diagnostic_sources_fixed || {}).length > 0
+                ? curDiag.diagnostic_sources_fixed
+                : nextDiag.diagnostic_sources_fixed,
+            diagnostic_sources_added:
+              Object.keys(curDiag.diagnostic_sources_added || {}).length > 0
+                ? curDiag.diagnostic_sources_added
+                : nextDiag.diagnostic_sources_added,
+          };
+        }
+        if (raw.plugins && typeof raw.plugins === 'object') {
+          entry.plugins = mergePluginsSnapshot(entry.plugins, raw.plugins);
+        }
+      }
     }
 
     // Fields updatable by both full events and compact delta events
@@ -1017,6 +1066,146 @@ async function appendRatingUpdate(workspaceRoot, update, deps) {
 }
 
 /**
+ * Appends a compact `enrichment` delta record onto an existing telemetry entry
+ * (e.g. enriching an out-of-band MCP record with host Git, diagnostics, and active plugins)
+ * without overwriting the original prompt, output, rating, or timestamp.
+ */
+async function appendEnrichmentUpdate(workspaceRoot, entryId, enrichment = {}, options = {}) {
+  const { redactor, clock = createClock(), lockOptions = {}, force = false } = options || {};
+  if (typeof entryId !== 'string' || entryId.trim().length === 0) {
+    throw new Error('appendEnrichmentUpdate requires a valid entry_id');
+  }
+  const cleanId = entryId.trim();
+  const payload = enrichment && typeof enrichment === 'object' ? enrichment : {};
+
+  // Fail-closed redaction on all incoming textual enrichment metadata BEFORE acquiring disk lock
+  const baseRedacted = await redactIncomingFields(redactor, {
+    prompt: typeof payload.active_file === 'string' && payload.active_file.trim()
+      ? payload.active_file.trim()
+      : undefined,
+    summary: typeof payload.git?.branch === 'string' ? payload.git.branch : undefined,
+    tags: Array.isArray(payload.git?.files_touched) ? payload.git.files_touched : [],
+  });
+
+  const ts = options.event_timestamp || payload.event_timestamp || clock.nowIso();
+  const rawGit = payload.git ? normalizeGit(payload.git) : null;
+  const normalizedGit = rawGit
+    ? {
+        ...rawGit,
+        branch: baseRedacted.summary ?? rawGit.branch,
+        files_touched:
+          baseRedacted.tags.length > 0 ? baseRedacted.tags : rawGit.files_touched,
+      }
+    : null;
+
+  let normalizedDiagnostics = null;
+  if (payload.diagnostics) {
+    const rawDiag = normalizeDiagnostics(payload.diagnostics);
+    const scrubDiagList = async (items) => {
+      const out = [];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const nextItem = { ...item };
+        if (typeof nextItem.message === 'string' && nextItem.message.trim()) {
+          nextItem.message = (await redactor.redactText(nextItem.message)).text;
+        }
+        if (typeof nextItem.relativePath === 'string' && nextItem.relativePath.trim()) {
+          nextItem.relativePath = (await redactor.redactText(nextItem.relativePath)).text;
+        }
+        out.push(nextItem);
+      }
+      return out;
+    };
+    const scrubbedCodes = [];
+    for (const c of rawDiag.error_codes_added) {
+      scrubbedCodes.push((await redactor.redactText(c)).text);
+    }
+    normalizedDiagnostics = {
+      ...rawDiag,
+      before: await scrubDiagList(rawDiag.before),
+      after: await scrubDiagList(rawDiag.after),
+      error_codes_added: scrubbedCodes,
+    };
+  }
+  const normalizedPlugins = payload.plugins ? normalizePluginsSnapshot(payload.plugins) : null;
+
+  const delta = {
+    schema_version: SCHEMA_VERSION,
+    entry_id: cleanId,
+    event_type: 'enrichment',
+    event_timestamp: ts,
+    ...(typeof baseRedacted.prompt === 'string' && baseRedacted.prompt.trim()
+      ? { active_file: baseRedacted.prompt.trim() }
+      : {}),
+    ...(typeof payload.language === 'string' && payload.language.trim()
+      ? { language: payload.language.trim() }
+      : {}),
+    ...(normalizedGit ? { git: normalizedGit } : {}),
+    ...(normalizedDiagnostics ? { diagnostics: normalizedDiagnostics } : {}),
+    ...(normalizedPlugins ? { plugins: normalizedPlugins } : {}),
+  };
+
+  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(workspaceRoot);
+  await fs.mkdir(vibelogDir, { recursive: true });
+
+  let skippedReason = null;
+  await withWriteLock(
+    lockPath,
+    async () => {
+      const existing = await readRawTelemetryRecords(telemetryPath);
+      const exists = existing.some((r) => r.entry_id === cleanId);
+      if (!exists) {
+        throw new Error(`Cannot enrich unknown entry_id: ${cleanId}`);
+      }
+      if (
+        !force &&
+        existing.some((r) => r.entry_id === cleanId && r.event_type === 'enrichment')
+      ) {
+        skippedReason = 'already_enriched';
+        return;
+      }
+
+      const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
+      await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
+
+      const summaryParts = [];
+      if (normalizedGit?.files_touched?.length) {
+        summaryParts.push(`files=${normalizedGit.files_touched.length}`);
+      }
+      if (normalizedPlugins) {
+        const pluginCount = new Set([
+          ...normalizedPlugins.activated_in_session,
+          ...normalizedPlugins.active_at_end,
+          ...(normalizedPlugins.active_plugins || []),
+        ]).size;
+        if (pluginCount > 0) summaryParts.push(`plugins=${pluginCount}`);
+      }
+      if (normalizedDiagnostics) {
+        summaryParts.push(
+          `diag=+${normalizedDiagnostics.errors_added}/-${normalizedDiagnostics.errors_fixed}`
+        );
+      }
+      await fs.appendFile(
+        logPath,
+        formatMirrorUpdateBlock({
+          entry_id: cleanId,
+          ts,
+          event_type: 'enrichment',
+          note: summaryParts.join(',') || 'host_enriched=true',
+        }),
+        'utf8'
+      );
+    },
+    lockOptions
+  );
+
+  if (skippedReason) {
+    return { skipped: true, reason: skippedReason, entry_id: cleanId };
+  }
+  return delta;
+}
+
+/**
  * Appends a compact `expected_outcome` delta record to `.vibelog/telemetry.jsonl`
  * and mirrors to `.vibelog/log.txt` under `.write.lock` after fail-closed redaction.
  */
@@ -1128,60 +1317,6 @@ async function appendAttachmentUpdate(workspaceRoot, update, deps) {
 }
 
 /**
- * Appends a compact `expected_outcome` delta record to `.vibelog/telemetry.jsonl`
- * and mirrors to `.vibelog/log.txt` under `.write.lock` after fail-closed redaction.
- */
-async function appendExpectedOutcomeUpdate(workspaceRoot, entryId, expectedOutcome, options = {}) {
-  const { redactor, clock = createClock(), lockOptions = {} } = options || {};
-  if (typeof entryId !== 'string' || entryId.trim().length === 0) {
-    throw new Error('appendExpectedOutcomeUpdate requires a valid entry_id');
-  }
-  const cleanRaw = typeof expectedOutcome === 'string' ? expectedOutcome.trim() : '';
-  const redacted = await redactIncomingFields(redactor, {
-    expected_outcome: cleanRaw || null,
-  });
-  const ts = options.event_timestamp || clock.nowIso();
-
-  const delta = {
-    schema_version: SCHEMA_VERSION,
-    entry_id: entryId.trim(),
-    event_type: 'expected_outcome',
-    event_timestamp: ts,
-    expected_outcome: redacted.expected_outcome,
-  };
-
-  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(workspaceRoot);
-  await fs.mkdir(vibelogDir, { recursive: true });
-
-  await withWriteLock(
-    lockPath,
-    async () => {
-      const existing = await readRawTelemetryRecords(telemetryPath);
-      const exists = existing.some((r) => r.entry_id === delta.entry_id);
-      if (!exists) {
-        throw new Error(`Cannot update expected_outcome for unknown entry_id: ${delta.entry_id}`);
-      }
-
-      const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
-      await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
-      await fs.appendFile(
-        logPath,
-        formatMirrorUpdateBlock({
-          entry_id: delta.entry_id,
-          ts,
-          event_type: 'expected_outcome',
-          note: delta.expected_outcome ? `expected=${delta.expected_outcome}` : 'expected=cleared',
-        }),
-        'utf8'
-      );
-    },
-    lockOptions
-  );
-
-  return delta;
-}
-
-/**
  * Appends a compact `note` delta record to `.vibelog/telemetry.jsonl` and
  * a compact `[UPDATE ...]` block to `.vibelog/log.txt` under `.write.lock`
  * after fail-closed secret redaction.
@@ -1233,60 +1368,6 @@ async function appendNoteUpdate(workspaceRoot, entryId, noteText, options = {}) 
           ts,
           event_type: 'note',
           note: delta.note_text,
-        }),
-        'utf8'
-      );
-    },
-    lockOptions
-  );
-
-  return delta;
-}
-
-/**
- * Appends a compact `expected_outcome` delta record to `.vibelog/telemetry.jsonl`
- * and mirrors to `.vibelog/log.txt` under `.write.lock` after fail-closed redaction.
- */
-async function appendExpectedOutcomeUpdate(workspaceRoot, entryId, expectedOutcome, options = {}) {
-  const { redactor, clock = createClock(), lockOptions = {} } = options || {};
-  if (typeof entryId !== 'string' || entryId.trim().length === 0) {
-    throw new Error('appendExpectedOutcomeUpdate requires a valid entry_id');
-  }
-  const cleanRaw = typeof expectedOutcome === 'string' ? expectedOutcome.trim() : '';
-  const redacted = await redactIncomingFields(redactor, {
-    expected_outcome: cleanRaw || null,
-  });
-  const ts = options.event_timestamp || clock.nowIso();
-
-  const delta = {
-    schema_version: SCHEMA_VERSION,
-    entry_id: entryId.trim(),
-    event_type: 'expected_outcome',
-    event_timestamp: ts,
-    expected_outcome: redacted.expected_outcome,
-  };
-
-  const { vibelogDir, telemetryPath, logPath, lockPath } = getTelemetryPaths(workspaceRoot);
-  await fs.mkdir(vibelogDir, { recursive: true });
-
-  await withWriteLock(
-    lockPath,
-    async () => {
-      const existing = await readRawTelemetryRecords(telemetryPath);
-      const exists = existing.some((r) => r.entry_id === delta.entry_id);
-      if (!exists) {
-        throw new Error(`Cannot update expected_outcome for unknown entry_id: ${delta.entry_id}`);
-      }
-
-      const prefix = await ensureTrailingNewlineBeforeAppend(telemetryPath);
-      await fs.appendFile(telemetryPath, `${prefix}${JSON.stringify(delta)}\n`, 'utf8');
-      await fs.appendFile(
-        logPath,
-        formatMirrorUpdateBlock({
-          entry_id: delta.entry_id,
-          ts,
-          event_type: 'expected_outcome',
-          note: delta.expected_outcome ? `expected=${delta.expected_outcome}` : 'expected=cleared',
         }),
         'utf8'
       );
@@ -1384,7 +1465,9 @@ async function mirrorTelemetryToStore(targetStoreRoot, payload, options = {}) {
       const isDelta =
         payload.event_type === 'note' ||
         payload.event_type === 'rating' ||
-        payload.event_type === 'attachment';
+        payload.event_type === 'attachment' ||
+        payload.event_type === 'expected_outcome' ||
+        payload.event_type === 'enrichment';
 
       if (!isDelta && hasEntry) {
         const sameEvent = existing.some(
@@ -1687,6 +1770,7 @@ module.exports = {
   VALID_IDES,
   VALID_RATINGS,
   appendAttachmentUpdate,
+  appendEnrichmentUpdate,
   appendEntry,
   appendExpectedOutcomeUpdate,
   appendNoteUpdate,

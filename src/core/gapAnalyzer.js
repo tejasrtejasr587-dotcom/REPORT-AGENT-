@@ -1,5 +1,6 @@
 'use strict';
 
+const { classifySessionFailure } = require('./analyzer');
 const { resolveAttributedFile } = require('./coach');
 const { DEFAULT_CONFIG } = require('./config');
 const { applyBuiltInRedaction } = require('./redactor');
@@ -60,6 +61,7 @@ function buildCorrectedPrompt({
   constraints = [],
   errorCodes = [],
   droppedConstraints = [],
+  failureCode = null,
 }) {
   const targetLine = file ? `Target File: ${file}` : 'Target Scope: <specify exact file(s)>';
   const goalLine = expected
@@ -73,7 +75,9 @@ function buildCorrectedPrompt({
   const errLine =
     Array.isArray(errorCodes) && errorCodes.length > 0
       ? `Fix / Avoid Errors: ${errorCodes.join(', ')}`
-      : 'Check Before Done: Run targeted tests and verify zero new editor errors.';
+      : failureCode
+        ? `Resolve Failure Type: ${failureCode}`
+        : 'Check Before Done: Run targeted tests and verify zero new editor errors.';
 
   return [targetLine, goalLine, constraintsBlock, errLine].join('\n\n');
 }
@@ -105,7 +109,7 @@ function extractGivenExpectedGot(entry, options = {}) {
     givenParts.push(`Stated constraints: ${promptConstraints.join('; ')}`);
   }
 
-  // Expected: strict preference order -> explicit user expectation first, else deterministic goal inference
+  // Expected: strict preference order -> explicit user expectation first, else prompt-derived goal (never outcome summary)
   let expected;
   let expectedSource;
   if (typeof entry?.expected_outcome === 'string' && entry.expected_outcome.trim()) {
@@ -113,12 +117,14 @@ function extractGivenExpectedGot(entry, options = {}) {
     expectedSource = 'user';
   } else {
     expectedSource = 'inferred';
-    if (typeof entry?.summary === 'string' && entry.summary.trim()) {
-      expected = cleanSnippet(entry.summary, 200);
-    } else if (Array.isArray(entry?.steps) && typeof entry.steps[0] === 'string' && entry.steps[0].trim()) {
-      expected = cleanSnippet(entry.steps[0], 200);
-    } else if (promptExcerpt) {
-      expected = `Complete prompt request cleanly without introducing errors: "${cleanSnippet(promptExcerpt, 120)}"`;
+    if (promptExcerpt) {
+      const firstSentence = cleanSnippet(
+        promptText.split(/(?<=[.!?])\s+|\r?\n/)[0] || promptExcerpt,
+        140
+      );
+      expected = `Complete prompt request cleanly without introducing errors: "${firstSentence}"`;
+    } else if (promptConstraints.length > 0) {
+      expected = `Complete task preserving constraints (${promptConstraints.join('; ')}) with zero errors.`;
     } else {
       expected = 'Modify target code cleanly with zero added errors and passing checks.';
     }
@@ -162,11 +168,33 @@ function extractGivenExpectedGot(entry, options = {}) {
     touchedFiles.length > 0 &&
     !touchedFiles.some((f) => promptText.toLowerCase().includes(normalizePosix(f).toLowerCase().split('/').pop()));
 
+  const classifiedFailure = errorCodes.length === 0 ? classifySessionFailure(entry) : null;
+
   if (droppedFromEarlier.length > 0) {
     rootCauseCategory = 'CONTEXT_DROP_ACROSS_CHATS';
     rootCause = `New thread omitted prior constraint(s) (${droppedFromEarlier.join('; ')}) established in ${droppedFromEntryId || 'an earlier session'} on ${file || 'this module'}.`;
     fixRecipe = 'Carry forward earlier constraints and file rules into the fresh chat prompt.';
     severity = 'high';
+  } else if (classifiedFailure) {
+    rootCauseCategory = classifiedFailure.code;
+    severity = entry?.rating === 'failed' || (score !== null && score < 50) ? 'high' : 'medium';
+    if (classifiedFailure.code === 'GIT_TLS_OR_PUSH') {
+      rootCause = `Git push / TLS remote sync failed (${classifiedFailure.matched}).`;
+      fixRecipe =
+        'Check CA root trust (e.g. git config http.sslBackend), remote auth credentials, and retry push cleanly.';
+    } else if (classifiedFailure.code === 'TEST_FAILURE') {
+      rootCause = `Automated test suite reported failures (${classifiedFailure.matched}).`;
+      fixRecipe =
+        'Run the isolated failing test suite, inspect assertion mismatches, and fix regressions before finishing.';
+    } else if (classifiedFailure.code === 'BUILD_OR_SYNTAX') {
+      rootCause = `Build, syntax, or missing module failure detected (${classifiedFailure.matched}).`;
+      fixRecipe =
+        'Run syntax validation (e.g. node -c), verify CommonJS imports/exports, and re-test.';
+    } else {
+      rootCause = `Runtime, path, or Windows lock/permission error occurred (${classifiedFailure.matched}).`;
+      fixRecipe =
+        'Verify file path containment, target existence, and open handles before retrying.';
+    }
   } else if (entry?.flags?.retry && errorCodes.length === 0) {
     rootCauseCategory = 'RETRY_LOOP_WITHOUT_DIAGNOSTICS';
     rootCause = 'Repeated similar prompt within 30 minutes without attaching exact compiler/test error output.';
@@ -195,6 +223,7 @@ function extractGivenExpectedGot(entry, options = {}) {
     constraints: promptConstraints,
     errorCodes,
     droppedConstraints: droppedFromEarlier,
+    failureCode: classifiedFailure?.code || null,
   });
 
   return {

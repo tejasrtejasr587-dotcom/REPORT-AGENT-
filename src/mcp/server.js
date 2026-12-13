@@ -1,9 +1,12 @@
 'use strict';
 
+const { execFile } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { promisify } = require('node:util');
 const { scoreEntry } = require('../core/analyzer');
 const { getGlobalStoreDir, resolveConfig } = require('../core/config');
+const { parseGitNumstat, parseGitStatusPorcelain } = require('../core/git');
 const { appendToNotepadMirror } = require('../core/notepadMirror');
 const { createRedactor } = require('../core/redactor');
 const {
@@ -57,6 +60,15 @@ const VIBELOG_TOOL_SCHEMA = Object.freeze({
         description: 'Optional topic tags.',
       },
       active_file: { type: 'string', description: 'Optional workspace-relative file path.' },
+      files_touched: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional workspace-relative files modified during this task.',
+      },
+      branch: {
+        type: ['string', 'null'],
+        description: 'Optional Git branch name (auto-detected from git if omitted).',
+      },
       workspace_path: {
         type: ['string', 'null'],
         description:
@@ -87,6 +99,74 @@ const VIBELOG_TOOL_SCHEMA = Object.freeze({
     },
   },
 });
+
+const execFileAsync = promisify(execFile);
+
+async function collectQuickGitForMcp(cwd) {
+  if (!cwd) return null;
+  const runGitQuick = async (args) => {
+    try {
+      const { stdout } = await execFileAsync('git', args, {
+        cwd,
+        timeout: 2000,
+        maxBuffer: 512 * 1024,
+        windowsHide: true,
+      });
+      return { ok: true, stdout: typeof stdout === 'string' ? stdout : String(stdout) };
+    } catch {
+      return { ok: false, stdout: '' };
+    }
+  };
+
+  const inside = await runGitQuick(['rev-parse', '--is-inside-work-tree']);
+  if (!inside.ok || inside.stdout.trim() !== 'true') {
+    return null;
+  }
+
+  let branch = null;
+  const brRes = await runGitQuick(['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (brRes.ok && brRes.stdout.trim()) {
+    branch = brRes.stdout.trim();
+  } else {
+    const sym = await runGitQuick(['symbolic-ref', '--short', 'HEAD']);
+    if (sym.ok && sym.stdout.trim()) branch = sym.stdout.trim();
+  }
+
+  const [statusRes, diffRes] = await Promise.all([
+    runGitQuick(['status', '--porcelain=v1', '-uall']),
+    runGitQuick(['diff', '--numstat', 'HEAD']),
+  ]);
+
+  const parsedStatus = statusRes.ok
+    ? parseGitStatusPorcelain(statusRes.stdout)
+    : { changedFiles: [], untracked: [] };
+  let numstat = diffRes.ok
+    ? parseGitNumstat(diffRes.stdout)
+    : { filesTouched: [], linesAdded: 0, linesRemoved: 0 };
+
+  let files = Array.from(
+    new Set([...(numstat.filesTouched || []), ...(parsedStatus.changedFiles || []), ...(parsedStatus.untracked || [])])
+  );
+
+  // If working tree is clean after commit, fall back cleanly to latest commit diff
+  if (files.length === 0) {
+    const showRes = await runGitQuick(['show', '--numstat', '--format=', 'HEAD']);
+    if (showRes.ok) {
+      const lastStat = parseGitNumstat(showRes.stdout);
+      if ((lastStat.filesTouched || []).length > 0) {
+        files = lastStat.filesTouched;
+        numstat = lastStat;
+      }
+    }
+  }
+
+  return {
+    branch,
+    files_touched: files.slice(0, 60),
+    lines_added: numstat.linesAdded || 0,
+    lines_removed: numstat.linesRemoved || 0,
+  };
+}
 
 function buildMcpClientConfigSnippet(workspaceRoot, serverScriptPath = path.join(__dirname, 'server.js')) {
   return {
@@ -315,6 +395,26 @@ function createMcpServer({
         0
       );
 
+      let autoGit = null;
+      if (!writingToGlobalDirect && targetResolved.capabilities.trusted) {
+        autoGit = await collectQuickGitForMcp(targetRoot).catch(() => null);
+      }
+
+      const explicitFiles = Array.isArray(args.files_touched)
+        ? args.files_touched.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim())
+        : [];
+      const mergedFiles = Array.from(
+        new Set([...explicitFiles, ...(autoGit?.files_touched || [])])
+      );
+      const resolvedBranch =
+        typeof args.branch === 'string' && args.branch.trim()
+          ? args.branch.trim()
+          : autoGit?.branch || null;
+      const resolvedActiveFile =
+        typeof args.active_file === 'string' && args.active_file.trim()
+          ? args.active_file.trim()
+          : mergedFiles[0] || null;
+
       const saved = await appendEntry(
         targetRoot,
         {
@@ -323,8 +423,17 @@ function createMcpServer({
           ide: normalizeIde(args.ide ?? null),
           model: normalizeModel(args.model ?? null),
           workspace_name: workspaceName,
-          active_file: typeof args.active_file === 'string' ? args.active_file : null,
+          active_file: resolvedActiveFile,
           language: typeof args.language === 'string' ? args.language : null,
+          git:
+            resolvedBranch || mergedFiles.length > 0 || autoGit
+              ? {
+                  branch: resolvedBranch,
+                  files_touched: mergedFiles,
+                  lines_added: autoGit?.lines_added ?? null,
+                  lines_removed: autoGit?.lines_removed ?? null,
+                }
+              : undefined,
           duration_sec:
             typeof args.duration_sec === 'number' && Number.isFinite(args.duration_sec)
               ? args.duration_sec
@@ -398,6 +507,8 @@ function createMcpServer({
               lesson_version: saved.lesson_version,
               score: saved.score,
               category: saved.category,
+              branch: resolvedBranch,
+              files_touched: mergedFiles,
               chat_thread_id: saved.chat_thread_id || null,
               steps_count: Array.isArray(saved.steps) ? saved.steps.length : 0,
             }),

@@ -11,6 +11,7 @@ const {
   assertPathInsideDir,
   decodeAndValidatePng,
 } = require('./media');
+const { formatProjectJourneyMarkdown } = require('./projectJourney');
 const { createClock } = require('./time');
 
 const NUMERIC_CSV_COLUMNS = new Set([
@@ -207,6 +208,10 @@ function buildReportMarkdown(analysis, options = {}) {
       );
     }
     lines.push('');
+  }
+
+  if (options.projectJourney && typeof options.projectJourney === 'object') {
+    lines.push(formatProjectJourneyMarkdown(options.projectJourney).trim(), '');
   }
 
   lines.push('## Charts', '');
@@ -450,6 +455,7 @@ async function exportReportBundle(workspaceRoot, entries, config = DEFAULT_CONFI
     generatedAt: telemetryJson.generated_at,
     theme,
     exportedPngFiles,
+    projectJourney: options.projectJourney || null,
   });
   const mdPath = assertPathInsideDir(bundleDir, path.join(bundleDir, 'report.md'));
   await fs.writeFile(mdPath, reportMd, 'utf8');

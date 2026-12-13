@@ -138,6 +138,7 @@ function buildPresentationSlidesData({
   organizedChats = null,
   gapReport = null,
   behaviorProfile = null,
+  projectJourney = null,
 }) {
   const s = analysis?.summary || { totalEntries: 0, overallMeanScore: null, totalErrorsFixed: 0, totalErrorsAdded: 0 };
   const projectName = projectXray?.projectName || 'Workspace';
@@ -150,6 +151,23 @@ function buildPresentationSlidesData({
   const habits = (behaviorProfile?.recommendations || []).slice(0, 4);
   const topPlugins = (pluginReport?.plugins || []).slice(0, 4).map((p) => `${p.displayName || p.id} (${p.role}): ${p.errorsCaughtOrFixed || 0} errors caught/fixed`);
 
+  const branches = projectJourney?.branches;
+  const origin = projectJourney?.originToNow;
+  const focus = projectJourney?.focusAudit;
+  const howToUse = projectJourney?.howToUse;
+  const branchSummaryLine = branches?.items?.length
+    ? `Active Branch: ${branches.currentBranch || 'n/a'} (${branches.items.length} branch(es), ${(branches.syncWarnings || []).length} sync alert(s))`
+    : null;
+  const originSummaryLine = origin?.started?.genesisDate
+    ? `Started ${origin.started.genesisDate.slice(0, 10)} -> Now: v${origin.goingNow?.version || 'local'} (${origin.goingNow?.totalCommits || 0} commits)`
+    : null;
+  const focusVerdictLine = focus
+    ? `Focus Verdict: ${focus.verdict} — ${String(focus.summary || '').slice(0, 110)}`
+    : null;
+  const howToUseLine = howToUse?.quickStartSteps?.[0]
+    ? `How To Use: ${String(howToUse.quickStartSteps[0]).slice(0, 120)}`
+    : null;
+
   return [
     {
       title: `VibeLog Report: ${projectName}`,
@@ -158,18 +176,20 @@ function buildPresentationSlidesData({
         `Scanned Files: ${projectXray?.totalFiles ?? 0} | Commits Indexed: ${projectXray?.gitHistory?.totalCommitsScanned ?? 0}`,
         `Logged Sessions: ${s.totalEntries} | Mean Score: ${s.overallMeanScore !== null ? s.overallMeanScore.toFixed(1) : 'n/a'}`,
         `Diagnostics Tracked: Fixed ${s.totalErrorsFixed} / Added ${s.totalErrorsAdded}`,
+        ...(originSummaryLine ? [originSummaryLine] : []),
       ],
       notes: `Executive title slide covering ${projectName} stack (${stack}) and project baseline.`,
     },
     {
-      title: 'Project X-Ray & Architecture Health',
-      subtitle: 'Codebase structure & Git change cadence',
+      title: 'Project X-Ray, Journey & Branches',
+      subtitle: 'Codebase structure, branch sync health & Git change cadence',
       bullets: [
         `Primary Entrypoints: ${(projectXray?.entrypoints || []).slice(0, 4).join(', ') || 'Auto-discovered'}`,
         `Top Hotspot: ${projectXray?.gitHistory?.hotspots?.[0] ? `${projectXray.gitHistory.hotspots[0].path} (${projectXray.gitHistory.hotspots[0].touches} commits)` : 'Non-git or initial repository'}`,
         `Live Workspace Errors: ${projectXray?.diagnosticsSummary?.totalErrors ?? 0} error(s), ${projectXray?.diagnosticsSummary?.totalWarnings ?? 0} warning(s)`,
+        ...(branchSummaryLine ? [branchSummaryLine] : []),
       ],
-      notes: 'Highlights structural entrypoints, active Git hotspots, and live editor diagnostics.',
+      notes: 'Highlights structural entrypoints, active Git branches, hotspots, and live editor diagnostics.',
     },
     {
       title: 'Knowledge Graph & God Nodes',
@@ -202,13 +222,15 @@ function buildPresentationSlidesData({
       notes: 'Measures third-party extensions from package manifests and diagnostic source attribution.',
     },
     {
-      title: 'Compounded Rules & Next Steps',
-      subtitle: 'Guardrails & action checklist',
+      title: 'Focus Audit, Rules & How To Use',
+      subtitle: 'End-product guardrails, cleanup & quick-start steps',
       bullets: [
-        ...(behaviorProfile?.workWithUserRules || []).slice(0, 3).map((r) => `${r.title}: ${r.guidance}`),
+        ...(focusVerdictLine ? [focusVerdictLine] : []),
+        ...(howToUseLine ? [howToUseLine] : []),
+        ...(behaviorProfile?.workWithUserRules || []).slice(0, 2).map((r) => `${r.title}: ${r.guidance}`),
         'Review AGENTS.md diff preview in Mistake Lab before approving compound rules.',
       ],
-      notes: 'Closing action plan backed by evidence from VibeLog analytics.',
+      notes: 'Closing action plan combining end-product focus audit, usage guide, and VibeLog rules.',
     },
   ];
 }
@@ -226,6 +248,7 @@ async function buildCopyPasteReport({
   organizedChats = null,
   gapReport = null,
   behaviorProfile = null,
+  projectJourney = null,
   config = DEFAULT_CONFIG,
   redactor = null,
 } = {}) {
@@ -242,7 +265,25 @@ async function buildCopyPasteReport({
     organizedChats,
     gapReport,
     behaviorProfile,
+    projectJourney,
   });
+
+  const journeySections = projectJourney
+    ? [
+        '## Project Journey & Branches',
+        `- **Started:** ${projectJourney.originToNow?.started?.genesisDate || 'unknown'} — ${projectJourney.originToNow?.started?.genesisMessage || projectJourney.originToNow?.started?.purpose || ''}`,
+        `- **Going Now:** v${projectJourney.originToNow?.goingNow?.version || 'n/a'} on \`${projectJourney.originToNow?.goingNow?.activeBranch || 'none'}\``,
+        ...(projectJourney.branches?.syncWarnings || []).map((w) => `- Sync Alert: ${w}`),
+        '',
+        '## Unnecessary Things & Focus Audit',
+        `- **Verdict:** ${projectJourney.focusAudit?.verdict || 'ON TRACK'} — ${projectJourney.focusAudit?.summary || ''}`,
+        ...(projectJourney.focusAudit?.topActions || []).map((a) => `- ${a}`),
+        '',
+        '## How To Use This End Product',
+        ...(projectJourney.howToUse?.quickStartSteps || []).map((st) => `- ${st}`),
+        '',
+      ]
+    : [];
 
   const mdLines = [
     `# VibeLog Executive Report — ${projectXray?.projectName || 'Workspace'}`,
@@ -252,17 +293,26 @@ async function buildCopyPasteReport({
     `- **Knowledge Graph:** ${graph?.stats?.nodeCount ?? 0} nodes, ${graph?.stats?.edgeCount ?? 0} edges`,
     `- **Organized Threads:** ${organizedChats?.totalThreads ?? 0} | **Pinpointed Mistakes:** ${gapReport?.totalGaps ?? 0}`,
     '',
-    ...slides.slice(2, 7).flatMap((sl) => [
+    ...slides.slice(1, 8).flatMap((sl) => [
       `## ${sl.title}`,
       ...sl.bullets.map((b) => `- ${b}`),
       '',
     ]),
+    ...journeySections,
   ];
   const rawMarkdown = `${mdLines.join('\n')}\n`;
 
   const rawPlain = [
     generateSummaryText(entries, effectiveAnalysis).trim(),
     '',
+    ...(projectJourney
+      ? [
+          'PROJECT JOURNEY & FOCUS VERDICT',
+          `- Verdict: ${projectJourney.focusAudit?.verdict || 'ON TRACK'} (${projectJourney.branches?.currentBranch || 'no-branch'})`,
+          ...(projectJourney.focusAudit?.topActions || []).slice(0, 3).map((a) => `- ${a}`),
+          '',
+        ]
+      : []),
     'ORGANIZED THREADS & MISTAKE LAB HIGHLIGHTS',
     ...(organizedChats?.threads || []).slice(0, 4).map((t) => `- [${t.status}] ${t.title} (${t.entryCount} entries)`),
     ...(gapReport?.gaps || []).slice(0, 4).map((g) => `- [${g.rootCauseCategory}] ${g.file || 'workspace'}: ${g.rootCause}`),
@@ -382,6 +432,7 @@ async function exportPresentationPptx({
   organizedChats = null,
   gapReport = null,
   behaviorProfile = null,
+  projectJourney = null,
   config = DEFAULT_CONFIG,
   redactor = null,
   clock = createClock(),
@@ -418,6 +469,7 @@ async function exportPresentationPptx({
     organizedChats,
     gapReport,
     behaviorProfile,
+    projectJourney,
   });
 
   // Fail-closed redaction BEFORE building OOXML parts

@@ -38,6 +38,17 @@ function getGlobalStoreDir(homeDir = os.homedir()) {
   return path.join(path.resolve(base), '.vibelog');
 }
 
+/**
+ * Resolves the user's default visible VibeLog reports directory (`~/Desktop/VibeLog-Reports`).
+ *
+ * @param {string} [homeDir]
+ * @returns {string}
+ */
+function getDefaultVisibleReportsDir(homeDir = os.homedir()) {
+  const base = typeof homeDir === 'string' && homeDir.trim() ? homeDir.trim() : os.homedir();
+  return path.join(path.resolve(base), 'Desktop', 'VibeLog-Reports');
+}
+
 const DEFAULT_CONFIG = Object.freeze({
   capture: Object.freeze({
     mcpEnabled: false,
@@ -108,6 +119,10 @@ const DEFAULT_CONFIG = Object.freeze({
     enabled: true,
     folderName: 'vibelog-data',
     generateHtmlDashboard: true,
+  }),
+  reports: Object.freeze({
+    visibleDir: '',
+    autoOpenToast: true,
   }),
 });
 
@@ -191,12 +206,18 @@ const AUTOPILOT_APP_SCHEMA = {
   enabled: { type: 'boolean' },
 };
 
+const REPORTS_SCHEMA = {
+  visibleDir: { type: 'absoluteDirOrEmpty' },
+  autoOpenToast: { type: 'boolean' },
+};
+
 function cloneDefaults() {
   return {
     capture: { ...DEFAULT_CONFIG.capture },
     notepad: { ...DEFAULT_CONFIG.notepad },
     storage: { ...DEFAULT_CONFIG.storage },
     online: { ...DEFAULT_CONFIG.online },
+    reports: { ...DEFAULT_CONFIG.reports },
     scoring: { ...DEFAULT_CONFIG.scoring },
     detectors: { ...DEFAULT_CONFIG.detectors },
     analytics: { ...DEFAULT_CONFIG.analytics },
@@ -337,6 +358,31 @@ function validateValue(keyPath, value, rule) {
     return { valid: true, value: trimmed };
   }
 
+  if (rule.type === 'absoluteDirOrEmpty') {
+    if (value === null || value === undefined || value === '') {
+      return { valid: true, value: '' };
+    }
+    if (typeof value !== 'string') {
+      return { valid: false, reason: `${keyPath} must be an absolute directory path string` };
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return { valid: true, value: '' };
+    }
+    if (/[\0\r\n]/.test(trimmed)) {
+      return { valid: false, reason: `${keyPath} contains invalid control characters` };
+    }
+    const isAbsWin = /^[A-Za-z]:[\\/]/.test(trimmed);
+    const isAbsPosix = process.platform !== 'win32' && path.posix.isAbsolute(trimmed);
+    if (!isAbsWin && !isAbsPosix) {
+      return {
+        valid: false,
+        reason: `${keyPath} must be a local absolute directory path (UNC/relative paths rejected)`,
+      };
+    }
+    return { valid: true, value: path.normalize(trimmed) };
+  }
+
   if (rule.type === 'autopilotStages') {
     if (!Array.isArray(value) || value.length === 0) {
       return { valid: false, reason: `${keyPath} must be a non-empty array of stage names` };
@@ -390,6 +436,9 @@ function applyLayer(target, rawLayer, sourceName, options, warnings) {
   }
 
   for (const [sectionKey, sectionValue] of Object.entries(rawLayer)) {
+    if (sectionValue === undefined) {
+      continue;
+    }
     if (sectionKey === 'capture') {
       if (!options.allowCaptureOptIn) {
         warnings.push(
@@ -529,6 +578,32 @@ function applyLayer(target, rawLayer, sourceName, options, warnings) {
       continue;
     }
 
+    if (sectionKey === 'reports') {
+      if (!options.allowCaptureOptIn) {
+        warnings.push(
+          `[${sourceName}] Security policy: reports settings cannot be set in ${sourceName}; ignoring 'reports'.`
+        );
+        continue;
+      }
+      if (!isPlainObject(sectionValue)) {
+        warnings.push(`[${sourceName}] reports must be an object; falling back to defaults.`);
+        continue;
+      }
+      for (const [k, v] of Object.entries(sectionValue)) {
+        if (!Object.prototype.hasOwnProperty.call(REPORTS_SCHEMA, k)) {
+          warnings.push(`[${sourceName}] Unknown key 'reports.${k}' ignored.`);
+          continue;
+        }
+        const res = validateValue(`reports.${k}`, v, REPORTS_SCHEMA[k]);
+        if (!res.valid) {
+          warnings.push(`[${sourceName}] Invalid ${res.reason}; keeping fallback value.`);
+        } else {
+          target.reports[k] = res.value;
+        }
+      }
+      continue;
+    }
+
     if (sectionKey === 'projectFolder') {
       if (!isPlainObject(sectionValue)) {
         warnings.push(`[${sourceName}] projectFolder must be an object; falling back to defaults.`);
@@ -660,8 +735,10 @@ module.exports = {
   ALLOWED_THEMES,
   DEFAULT_CONFIG,
   ONLINE_SCHEMA,
+  REPORTS_SCHEMA,
   STORAGE_SCHEMA,
   PROJECT_FOLDER_NAME_RE,
+  getDefaultVisibleReportsDir,
   getGlobalStoreDir,
   resolveConfig,
 };

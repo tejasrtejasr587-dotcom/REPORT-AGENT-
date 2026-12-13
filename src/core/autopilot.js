@@ -30,6 +30,16 @@ const DEFAULT_IGNORE_GLOBS = Object.freeze([
   'build/**',
   '.vibelog/**',
   'vibelog-data/**',
+  '**/*.vsix',
+  '**/*.png',
+  '**/*.jpg',
+  '**/*.jpeg',
+  '**/*.gif',
+  '**/*.zip',
+  '**/*.lock',
+  '**/*.exe',
+  '**/*.dll',
+  '**/*.log',
 ]);
 
 const DEFAULT_AUTOPILOT_PROFILE = Object.freeze({
@@ -549,6 +559,32 @@ async function executeAutopilotOrder({
   };
 }
 
+/**
+ * Returns true when an automated session has no real user prompt AND touched zero
+ * non-ignored source files with zero line/diagnostic diffs — preventing empty noise logs.
+ */
+function shouldSkipEmptyAutopilotSession({
+  prompt = '',
+  filesTouched = [],
+  linesAdded = 0,
+  linesRemoved = 0,
+  errorsFixed = 0,
+  errorsAdded = 0,
+  ignoreGlobs = DEFAULT_IGNORE_GLOBS,
+} = {}) {
+  const cleanPrompt = typeof prompt === 'string' ? prompt.trim() : '';
+  const hasRealPrompt =
+    cleanPrompt.length > 0 && !cleanPrompt.startsWith('Autopilot automated session (');
+  const globs = Array.isArray(ignoreGlobs) && ignoreGlobs.length > 0 ? ignoreGlobs : DEFAULT_IGNORE_GLOBS;
+  const codeFiles = (Array.isArray(filesTouched) ? filesTouched : []).filter((f) => {
+    if (typeof f !== 'string' || !f.trim()) return false;
+    return !matchesAnyIgnoreGlob(f, globs);
+  });
+  const lineDiff = (Number(linesAdded) || 0) + (Number(linesRemoved) || 0);
+  const diagDiff = (Number(errorsFixed) || 0) + (Number(errorsAdded) || 0);
+  return !hasRealPrompt && codeFiles.length === 0 && lineDiff <= 0 && diagDiff <= 0;
+}
+
 module.exports = {
   DEFAULT_AUTOPILOT_PROFILE,
   DEFAULT_IGNORE_GLOBS,
@@ -561,5 +597,6 @@ module.exports = {
   loadAutopilotProfile,
   matchesAnyIgnoreGlob,
   saveAutopilotProfile,
+  shouldSkipEmptyAutopilotSession,
   validateAutopilotProfile,
 };

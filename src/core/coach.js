@@ -1,6 +1,6 @@
 'use strict';
 
-const { analyzeEntries } = require('./analyzer');
+const { analyzeEntries, classifySessionFailure } = require('./analyzer');
 const { DEFAULT_CONFIG } = require('./config');
 const { parseIsoWithOffset } = require('./time');
 
@@ -146,7 +146,16 @@ function answerScoreDrop(question, analysis, config) {
     const tags = Array.from(
       new Set((e.tags || []).filter((t) => typeof t === 'string' && t.trim()))
     );
-    const cats = codes.length > 0 ? codes : tags.length > 0 ? tags : ['Uncategorized'];
+    const classifiedFailure =
+      codes.length === 0 && tags.length === 0 ? classifySessionFailure(e) : null;
+    const cats =
+      codes.length > 0
+        ? codes
+        : tags.length > 0
+          ? tags
+          : classifiedFailure
+            ? [classifiedFailure.code]
+            : ['Uncategorized'];
     const share = pointsLost / cats.length;
     for (const cat of cats) {
       if (!latestPareto.has(cat)) {

@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { DEFAULT_CONFIG } = require('./config');
+const { DEFAULT_CONFIG, getDefaultVisibleReportsDir } = require('./config');
 const { generateSummaryText } = require('./export');
 const {
   THEME_SWATCHES,
@@ -10,6 +10,10 @@ const {
   resolveTheme,
 } = require('./themes');
 const { renderMistakeLabTabHtml } = require('./ui/mistakeLabTab');
+const {
+  renderProjectJourneyTabHtml,
+  renderSavedReportsShelfHtml,
+} = require('./ui/projectJourneyTab');
 
 const ISSUE_KEYWORD_RE =
   /\b(fix|fixed|fixing|bug|bugs|error|errors|crash|crashed|fail|failed|broken|issue|issues|debug|patch|patched|regress\w*)\b/i;
@@ -552,6 +556,7 @@ function renderProjectXRayOverviewHtml({
           <div class="muted">${escapeHtml(String(projectXray.totalFiles || 0))} file(s) scanned · ${escapeHtml(String(projectXray.gitHistory?.totalCommitsScanned || 0))} commits indexed · ${escapeHtml(String(diag.totalErrors || 0))} error(s), ${escapeHtml(String(diag.totalWarnings || 0))} warning(s) · ${escapeHtml(String(plugSummary.totalPlugins || 0))} plugin(s)</div>
         </div>
         <div class="actions">
+          <button type="button" id="btn-jump-journey" data-jump-tab="journey">Project Focus &amp; Branches</button>
           <button type="button" id="btn-jump-graph" data-jump-tab="graph">Explore Knowledge Graph</button>
           <button type="button" id="btn-jump-chat" data-jump-tab="chat">Ask Offline Chat</button>
           <button type="button" id="btn-start-live-autopilot" class="primary" ${isTrusted ? '' : 'disabled'}>${apActive ? 'Autopilot Running' : 'Start Live Autopilot'}</button>
@@ -773,9 +778,6 @@ function renderSetupStudioTabHtml({
   isTrusted = false,
   autopilotProfile = null,
   autopilotStatus = null,
-  organizedChats = null,
-  gapReport = null,
-  behaviorProfile = null,
 }) {
   const cfg = config || DEFAULT_CONFIG;
   const ui = { ...DEFAULT_CONFIG.ui, ...(cfg.ui || {}) };
@@ -986,9 +988,15 @@ function renderSetupStudioTabHtml({
 
       <div class="studio-two-col">
         <section class="card">
-          <h2>6. Storage &amp; Local Mirrors</h2>
+          <h2>6. Storage &amp; Visible Reports Hub</h2>
           <div class="studio-stack">
             <label class="studio-check"><input type="checkbox" id="studio-storage-global" ${storage.globalStoreEnabled !== false ? 'checked' : ''} /> Mirror entries to personal ~/.vibelog Global Store (User Settings Only)</label>
+            <div class="studio-field">
+              <span>Visible Reports Folder (PowerPoint .pptx, Markdown, HTML)</span>
+              <div class="muted mono" id="studio-reports-dir-display">${cleanHtml(cfg.reports?.visibleDir || getDefaultVisibleReportsDir())}</div>
+              <div><button type="button" id="btn-studio-choose-reports-dir">Choose Visible Reports Folder</button></div>
+            </div>
+            <label class="studio-check"><input type="checkbox" id="studio-reports-auto-toast" ${cfg.reports?.autoOpenToast !== false ? 'checked' : ''} /> Offer 1-click "Open File / Open Reports Folder" toast after every export</label>
             <div class="studio-field">
               <span>Windows Notepad Plain-Text Mirror</span>
               <div class="muted mono">${notepadPath ? escapeHtml(notepadPath) : 'Not configured yet'}</div>
@@ -1006,15 +1014,17 @@ function renderSetupStudioTabHtml({
           <div class="banner info">Offline by default: 100% of core telemetry, charts, and deterministic Coach make zero network calls. API keys stay strictly in OS SecretStorage.</div>
           <div class="studio-stack">
             <label class="studio-check"><input type="checkbox" id="studio-online-enabled" ${online.enabled ? 'checked' : ''} /> Enable Opt-In Online Mode (<code>vibelog.online.enabled</code>)</label>
-            <label class="studio-check"><input type="checkbox" id="studio-online-lookup" ${online.allowPluginLookup ? 'checked' : ''} ${online.enabled ? '' : 'disabled'} /> Allow Open VSX Plugin Metadata Lookup &amp; Local Cache</label>
-            <label class="studio-check"><input type="checkbox" id="studio-online-ai" ${online.allowAiCoach ? 'checked' : ''} ${online.enabled ? '' : 'disabled'} /> Allow BYOK AI Deep Coach (Fail-Closed Redaction)</label>
-            <label class="studio-field">
-              <span>AI HTTPS Endpoint (HTTPS scheme applied automatically)</span>
-              <input type="text" id="studio-online-endpoint" class="studio-input mono" value="${escapeHtml(endpointDisplay)}" placeholder="api.openai.com/v1/chat/completions" ${online.enabled ? '' : 'disabled'} />
-            </label>
-            <div class="actions">
-              <button type="button" id="btn-set-api-key">Set SecretStorage API Key</button>
-              <span id="studio-apikey-status" class="chip">${hasApiKey ? 'SecretStorage Key: Configured' : 'SecretStorage Key: Not set'}</span>
+            <div id="studio-online-subpanel" class="online-subpanel ${online.enabled ? 'active' : ''}">
+              <label class="studio-check"><input type="checkbox" id="studio-online-lookup" ${online.allowPluginLookup ? 'checked' : ''} ${online.enabled ? '' : 'disabled'} /> Allow Open VSX Plugin Metadata Lookup &amp; Local Cache</label>
+              <label class="studio-check"><input type="checkbox" id="studio-online-ai" ${online.allowAiCoach ? 'checked' : ''} ${online.enabled ? '' : 'disabled'} /> Allow BYOK AI Deep Coach (Fail-Closed Redaction)</label>
+              <label class="studio-field">
+                <span>AI HTTPS Endpoint (HTTPS scheme applied automatically)</span>
+                <input type="text" id="studio-online-endpoint" class="studio-input mono" value="${escapeHtml(endpointDisplay)}" placeholder="api.openai.com/v1/chat/completions" ${online.enabled ? '' : 'disabled'} />
+              </label>
+              <div class="actions">
+                <button type="button" id="btn-set-api-key">Set SecretStorage API Key</button>
+                <span id="studio-apikey-status" class="chip">${hasApiKey ? 'SecretStorage Key: Configured' : 'SecretStorage Key: Not set'}</span>
+              </div>
             </div>
           </div>
         </section>
@@ -1089,8 +1099,23 @@ function renderSharedStyles(theme) {
       border-radius: 999px; font-size: 11px; font-weight: 700;
       border: 1px solid var(--vl-border); background: var(--vl-card); color: var(--vl-text);
     }
+    .status-pill.clickable { cursor: pointer; }
+    .status-pill.clickable:hover:not(:disabled) { border-color: var(--vl-primary); }
+    .status-pill.online { border-color: var(--vl-primary); }
     .status-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; background: var(--vl-positive); }
     .status-pill.online .status-dot { background: var(--vl-primary); }
+    .reports-shelf-card { border-left: 4px solid var(--vl-secondary); }
+    .reports-shelf-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-top: 8px; }
+    .report-shelf-item {
+      border: 1px solid var(--vl-border); border-radius: 6px; padding: 8px 10px;
+      background: var(--vl-bg); display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+    }
+    .report-shelf-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; word-break: break-all; }
+    .online-subpanel {
+      display: flex; flex-direction: column; gap: 10px; padding: 10px;
+      border-radius: 6px; border: 1px dashed var(--vl-border); background: var(--vl-bg);
+    }
+    .online-subpanel.active { border: 1px solid var(--vl-primary); }
     .quick-swatches { display: inline-flex; align-items: center; gap: 5px; }
     .swatch-dot-btn {
       width: 18px; height: 18px; padding: 0; border-radius: 999px;
@@ -1555,12 +1580,33 @@ function buildClientScriptBody() {
       const onlineLookupBox = document.getElementById('studio-online-lookup');
       const onlineAiBox = document.getElementById('studio-online-ai');
       const onlineEndpointInput = document.getElementById('studio-online-endpoint');
+      const onlineSubpanel = document.getElementById('studio-online-subpanel');
+      function syncOnlineControlStates(on) {
+        if (onlineLookupBox) onlineLookupBox.disabled = !on;
+        if (onlineAiBox) onlineAiBox.disabled = !on;
+        if (onlineEndpointInput) onlineEndpointInput.disabled = !on;
+        if (onlineSubpanel) onlineSubpanel.classList.toggle('active', Boolean(on));
+      }
       if (onlineEnabledBox) {
         onlineEnabledBox.addEventListener('change', () => {
-          const on = onlineEnabledBox.checked;
-          if (onlineLookupBox) onlineLookupBox.disabled = !on;
-          if (onlineAiBox) onlineAiBox.disabled = !on;
-          if (onlineEndpointInput) onlineEndpointInput.disabled = !on;
+          syncOnlineControlStates(onlineEnabledBox.checked);
+        });
+      }
+
+      const onlinePillBtn = document.getElementById('online-status-pill');
+      if (onlinePillBtn) {
+        onlinePillBtn.addEventListener('click', () => {
+          if (onlinePillBtn.disabled) return;
+          if (vscode) {
+            vscode.postMessage({ type: 'toggleOnlineMode' });
+          }
+        });
+      }
+
+      const chooseStudioReportsBtn = document.getElementById('btn-studio-choose-reports-dir');
+      if (chooseStudioReportsBtn) {
+        chooseStudioReportsBtn.addEventListener('click', () => {
+          if (vscode) vscode.postMessage({ type: 'chooseReportsFolder' });
         });
       }
 
@@ -1645,6 +1691,11 @@ function buildClientScriptBody() {
             },
             storage: {
               globalStoreEnabled: Boolean(document.getElementById('studio-storage-global')?.checked),
+            },
+            reports: {
+              autoOpenToast: document.getElementById('studio-reports-auto-toast')
+                ? Boolean(document.getElementById('studio-reports-auto-toast').checked)
+                : true,
             },
             online: {
               enabled: Boolean(onlineEnabledBox?.checked),
@@ -2308,7 +2359,86 @@ function buildClientScriptBody() {
         } else if (msg.type === 'behaviorSyncResult') {
           const st = document.getElementById('behavior-sync-status');
           if (st) st.textContent = msg.message || '';
+        } else if (msg.type === 'onlineModeChanged') {
+          const pill = document.getElementById('online-status-pill');
+          const lbl = document.getElementById('online-status-label');
+          const isOn = Boolean(msg.enabled);
+          if (pill) {
+            pill.classList.toggle('online', isOn);
+            pill.classList.toggle('offline', !isOn);
+            pill.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+          }
+          if (lbl) {
+            lbl.textContent = msg.label || (isOn ? 'Mode: Online Enhanced' : 'Mode: Offline (100% Local)');
+          }
+          if (onlineEnabledBox) onlineEnabledBox.checked = isOn;
+          syncOnlineControlStates(isOn);
+        } else if (msg.type === 'projectGoalSaved') {
+          const gst = document.getElementById('goal-save-status');
+          const gText = document.getElementById('journey-goal-text');
+          if (gst) gst.textContent = msg.ok ? 'Saved to .vibelog/GOAL.md cleanly.' : (msg.error || 'Could not save goal.');
+          if (gText && msg.ok && msg.goalText) gText.textContent = msg.goalText;
+          if (msg.ok) document.getElementById('goal-editor-box')?.classList.add('hidden');
+        } else if (msg.type === 'reportsFolderUpdated' && msg.visibleDir) {
+          const d1 = document.getElementById('reports-visible-dir-label');
+          const d2 = document.getElementById('studio-reports-dir-display');
+          if (d1) d1.textContent = 'Folder: ' + msg.visibleDir;
+          if (d2) d2.textContent = msg.visibleDir;
         }
+      });
+
+      // Saved Reports Shelf & Project Journey handlers
+      document.getElementById('btn-shelf-export-pptx')?.addEventListener('click', () => {
+        if (!vscode) return;
+        const st = document.getElementById('reports-shelf-status');
+        if (st) st.textContent = 'Exporting PowerPoint (.pptx) to Visible Reports Hub...';
+        vscode.postMessage({ type: 'exportPptx' });
+      });
+
+      document.getElementById('btn-shelf-export-bundle')?.addEventListener('click', () => {
+        const exportBtn = document.getElementById('btn-export-bundle');
+        if (exportBtn) exportBtn.click();
+      });
+
+      document.getElementById('btn-open-reports-folder')?.addEventListener('click', () => {
+        if (vscode) vscode.postMessage({ type: 'openReportsFolder' });
+      });
+
+      document.getElementById('btn-choose-reports-folder')?.addEventListener('click', () => {
+        if (vscode) vscode.postMessage({ type: 'chooseReportsFolder' });
+      });
+
+      document.getElementById('saved-reports-shelf')?.addEventListener('click', (ev) => {
+        const target = ev.target;
+        if (!(target instanceof HTMLElement) || !vscode) return;
+        const openBtn = target.closest('[data-open-report]');
+        if (openBtn) {
+          const filePath = openBtn.getAttribute('data-open-report');
+          if (filePath) vscode.postMessage({ type: 'openReportFile', filePath });
+          return;
+        }
+        const revBtn = target.closest('[data-reveal-report]');
+        if (revBtn) {
+          const filePath = revBtn.getAttribute('data-reveal-report');
+          if (filePath) vscode.postMessage({ type: 'revealReportInExplorer', filePath });
+        }
+      });
+
+      document.getElementById('btn-toggle-goal-editor')?.addEventListener('click', () => {
+        document.getElementById('goal-editor-box')?.classList.toggle('hidden');
+      });
+
+      document.getElementById('btn-save-project-goal')?.addEventListener('click', () => {
+        if (!vscode) return;
+        const ta = document.getElementById('project-goal-textarea');
+        const gst = document.getElementById('goal-save-status');
+        const goalText = ta ? ta.value.trim() : '';
+        if (gst) gst.textContent = 'Redacting and saving to .vibelog/GOAL.md...';
+        vscode.postMessage({ type: 'saveProjectGoal', goalText });
+      });
+
+      document.getElementById('btn-refresh-journey')?.addEventListener('click', () => {
+        if (vscode) vscode.postMessage({ type: 'refreshJourney' });
       });
 
       // Mistake Lab, Organizer & 1-Click Report handlers
@@ -2677,6 +2807,9 @@ function buildHtmlDocument({
   organizedChats = null,
   gapReport = null,
   behaviorProfile = null,
+  projectJourney = null,
+  savedReportsIndex = null,
+  visibleReportsDir = '',
 }) {
   const effectiveConfig = config || DEFAULT_CONFIG;
   const resolvedTheme = resolveTheme(themeName, {
@@ -2714,7 +2847,8 @@ function buildHtmlDocument({
     initialTab === 'setup' ||
     initialTab === 'graph' ||
     initialTab === 'chat' ||
-    initialTab === 'mistakes'
+    initialTab === 'mistakes' ||
+    initialTab === 'journey'
       ? initialTab
       : 'overview';
 
@@ -2877,6 +3011,28 @@ function buildHtmlDocument({
     })
     .join('');
 
+  const resolvedVisibleDir =
+    (typeof visibleReportsDir === 'string' && visibleReportsDir.trim()) ||
+    effectiveConfig?.reports?.visibleDir ||
+    getDefaultVisibleReportsDir();
+  const cachedOnlineMetaCount = pluginReport?.summary?.onlineCachedCount || 0;
+  const onlinePillLabel = !resolvedOnlineStatus.enabled
+    ? 'Mode: Offline (100% Local)'
+    : onlineStatus?.cachedCount > 0 || cachedOnlineMetaCount > 0
+      ? 'Mode: Online Enhanced (Cached)'
+      : 'Mode: Online Enhanced';
+
+  const savedReportsShelfHtml = renderSavedReportsShelfHtml({
+    visibleDir: resolvedVisibleDir,
+    savedReportsIndex,
+    isTrusted,
+    standalone,
+  });
+  const projectJourneyHtml = renderProjectJourneyTabHtml({
+    projectJourney,
+    isTrusted,
+    standalone,
+  });
   const detailedStepsHtml = renderDetailedStepsSectionHtml(analysis.entries || []);
   const projectXrayHtml = renderProjectXRayOverviewHtml({
     projectXray,
@@ -2943,10 +3099,10 @@ function buildHtmlDocument({
       <h1>VibeLog Analytics</h1>
       <div class="header-meta">
         <span class="muted">Theme: ${escapeHtml(resolvedTheme.label)} (${escapeHtml(resolvedTheme.id)})</span>
-        <span id="online-status-pill" class="status-pill ${resolvedOnlineStatus.enabled ? 'online' : 'offline'}">
+        <button type="button" id="online-status-pill" class="status-pill clickable ${resolvedOnlineStatus.enabled ? 'online' : 'offline'}" aria-pressed="${resolvedOnlineStatus.enabled ? 'true' : 'false'}" title="Click to toggle Offline / Online Hybrid Mode" ${standalone ? 'disabled' : ''}>
           <span class="status-dot"></span>
-          ${resolvedOnlineStatus.enabled ? 'Online Enhanced' : 'Offline (100% Local)'}
-        </span>
+          <span id="online-status-label">${escapeHtml(onlinePillLabel)}</span>
+        </button>
         <span id="quick-theme-swatches" class="quick-swatches" role="group" aria-label="Quick Theme Switcher">
           ${quickSwatchesHtml}
         </span>
@@ -2962,6 +3118,7 @@ function buildHtmlDocument({
   <div class="nav-strip">
     <nav class="tab-bar" role="tablist" aria-label="VibeLog Dashboard Sections">
       <button type="button" id="tab-btn-overview" class="tab-btn ${activeTab === 'overview' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'overview' ? 'true' : 'false'}" data-tab="overview">Overview &amp; Charts</button>
+      <button type="button" id="tab-btn-journey" class="tab-btn ${activeTab === 'journey' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'journey' ? 'true' : 'false'}" data-tab="journey">Project Focus &amp; Journey</button>
       <button type="button" id="tab-btn-graph" class="tab-btn ${activeTab === 'graph' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'graph' ? 'true' : 'false'}" data-tab="graph">Knowledge Graph</button>
       <button type="button" id="tab-btn-chat" class="tab-btn ${activeTab === 'chat' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'chat' ? 'true' : 'false'}" data-tab="chat">Search &amp; Offline Chat</button>
       <button type="button" id="tab-btn-mistakes" class="tab-btn ${activeTab === 'mistakes' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'mistakes' ? 'true' : 'false'}" data-tab="mistakes">Mistake Lab &amp; Organizer</button>
@@ -2979,6 +3136,7 @@ function buildHtmlDocument({
   ${scopeBannerHtml}
   ${trustBannerHtml}
   ${alertBannerHtml}
+  ${savedReportsShelfHtml}
 
   <div id="tab-overview" class="tab-panel ${activeTab === 'overview' ? 'active' : ''}" role="tabpanel">
     ${projectXrayHtml}
@@ -3018,6 +3176,10 @@ function buildHtmlDocument({
         </tbody>
       </table>
     </section>
+  </div>
+
+  <div id="tab-journey" class="tab-panel ${activeTab === 'journey' ? 'active' : ''}" role="tabpanel">
+    ${projectJourneyHtml}
   </div>
 
   <div id="tab-graph" class="tab-panel ${activeTab === 'graph' ? 'active' : ''}" role="tabpanel">
@@ -3108,7 +3270,9 @@ module.exports = {
   renderKnowledgeGraphTabHtml,
   renderMistakeLabTabHtml,
   renderPluginIntelligenceTabHtml,
+  renderProjectJourneyTabHtml,
   renderProjectXRayOverviewHtml,
+  renderSavedReportsShelfHtml,
   renderSearchAndChatTabHtml,
   renderSetupStudioTabHtml,
   stripRawUrlSchemes,

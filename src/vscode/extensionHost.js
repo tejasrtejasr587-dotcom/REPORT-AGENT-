@@ -13,6 +13,7 @@ const { importChatTranscript, organizeChatSessions } = require('../core/chatOrga
 const coach = require('../core/coach');
 const compounder = require('../core/compounder');
 const configMod = require('../core/config');
+const { diffDiagnosticSnapshots, normalizeRelativePath } = require('../core/diagnostics');
 const { ERROR_CODES, getErrorMessage } = require('../core/errorMessages');
 const exportMod = require('../core/export');
 const { analyzeProjectGaps } = require('../core/gapAnalyzer');
@@ -24,8 +25,14 @@ const { appendToNotepadMirror, ensureNotepadFile, validateNotepadPath } = requir
 const { fetchOpenVsxMetadata, loadPluginCache } = require('../core/onlineService');
 const { buildPluginIntelligenceReport } = require('../core/pluginAnalyzer');
 const { buildCopyPasteReport, exportPresentationPptx } = require('../core/presentationExport');
+const { analyzeProjectJourney } = require('../core/projectJourney');
 const { scanCompletedProject } = require('../core/projectScanner');
 const { createRedactor, scanTextForSecrets } = require('../core/redactor');
+const {
+  readReportsIndex,
+  resolveVisibleReportsDir,
+  saveReportToVisibleHub,
+} = require('../core/reportsHub');
 const { buildSearchIndex } = require('../core/searchEngine');
 const seed = require('../core/seed');
 const telemetry = require('../core/telemetry');
@@ -35,11 +42,17 @@ const { applyMcpConfigEdit, previewMcpConfigEdit } = require('../mcp/server');
 const { ActionRouter } = require('./actionRouter');
 const { createAutopilotRunner } = require('./autopilotRunner');
 const { collectAllWorkspaceDiagnostics, collectDiagnosticsSnapshot } = require('./diagnosticsSnapshot');
-const { captureGitEnd, captureGitStart, collectGitHistoryLog } = require('./gitSnapshot');
+const {
+  captureGitEnd,
+  captureGitStart,
+  collectGitHistoryLog,
+  collectGitJourneySnapshot,
+} = require('./gitSnapshot');
 const { resetOnboardingState, runOnboarding } = require('./onboarding');
 const { getActiveThirdPartyPluginIds, inspectInstalledPlugins } = require('./pluginInspector');
 const { PromptBar } = require('./promptBar');
 const { createSessionManager } = require('./sessionManager');
+const { createSidebarProvider } = require('./sidebarProvider');
 const { StatusBarHud } = require('./statusBarHud');
 const { SECRET_ONLINE_API_KEY, createDashboardController } = require('./webviewPanel');
 
@@ -55,10 +68,12 @@ const {
 const { DEFAULT_CONFIG, resolveConfig } = configMod;
 const { exportReportBundle } = exportMod;
 const {
+  appendEnrichmentUpdate,
   getGlobalStoreDir,
   getTelemetryPaths,
   mirrorWorkspaceEventToGlobalStore,
   readEntries,
+  readRawTelemetryRecords,
   syncWorkspaceToGlobalStore,
 } = telemetry;
 
@@ -102,6 +117,7 @@ const USER_SETTING_KEYS = {
   rules: ['autoStartOnEdit', 'autoCompoundPrompt'],
   ux: ['autoDetectCommit', 'idlePromptMinutes', 'hudEnabled'],
   notepad: ['filePath'],
+  reports: ['visibleDir', 'autoOpenToast'],
 };
 
 function getPrimaryWorkspaceRoot() {
@@ -284,6 +300,17 @@ function activate(context, options = {}) {
       : null;
   }
 
+  function getActiveVisibleReportsDir() {
+    const customUserDir = currentResolved?.config?.reports?.visibleDir;
+    if (typeof customUserDir === 'string' && customUserDir.trim()) {
+      return resolveVisibleReportsDir(currentResolved.config);
+    }
+    if (typeof options.visibleReportsDir === 'string' && options.visibleReportsDir.trim()) {
+      return path.resolve(options.visibleReportsDir.trim());
+    }
+    return resolveVisibleReportsDir(currentResolved.config);
+  }
+
   const redactor = createRedactor({
     customPatterns: currentResolved.config.redaction.customPatterns,
     workerTimeoutMs: currentResolved.config.redaction.workerTimeoutMs,
@@ -346,10 +373,32 @@ function activate(context, options = {}) {
       ? passedEntries
       : await readEntries(workspaceRoot).catch(() => []);
     const lessonsText = await readWorkspaceLessonsText(workspaceRoot);
-    const [gitLogText, installedPlugins] = await Promise.all([
+    const readSmallOptional = async (relPath) => {
+      try {
+        const target = assertPathInsideDir(path.resolve(workspaceRoot), path.resolve(workspaceRoot, relPath));
+        const st = await fs.stat(target);
+        if (st.size > 262144) return '';
+        return await fs.readFile(target, 'utf8');
+      } catch {
+        return '';
+      }
+    };
+    const [gitLogText, gitSummary, installedPlugins, goalText, pkgRaw, readmeText] = await Promise.all([
       collectGitHistoryLog(workspaceRoot, { isTrusted: true }).catch(() => ''),
+      collectGitJourneySnapshot(workspaceRoot, { isTrusted: true }).catch(() => null),
       Promise.resolve(inspectInstalledPlugins({ vscodeApi: vscode, isTrusted: true })),
+      readSmallOptional('.vibelog/GOAL.md'),
+      readSmallOptional('package.json'),
+      readSmallOptional('README.md'),
     ]);
+    let packageJson = null;
+    if (pkgRaw) {
+      try {
+        packageJson = JSON.parse(pkgRaw);
+      } catch {
+        packageJson = null;
+      }
+    }
     const currentDiagnostics = collectAllWorkspaceDiagnostics(workspaceRoot);
 
     const cachePath = path.join(getTelemetryPaths(workspaceRoot).vibelogDir, 'plugin-cache.json');
@@ -383,6 +432,19 @@ function activate(context, options = {}) {
       graph,
     });
 
+    const analysis = analyzeEntries(entries, currentResolved.config);
+    const projectJourney = analyzeProjectJourney({
+      workspaceFiles: projectXray.scannedFiles || [],
+      gitSummary,
+      entries,
+      analysis,
+      projectXray,
+      packageJson,
+      readmeText,
+      goalText,
+      clock,
+    });
+
     const searchIndex = buildSearchIndex({
       projectXray,
       graph,
@@ -402,8 +464,11 @@ function activate(context, options = {}) {
       organizedChats,
       gapReport,
       behaviorProfile,
+      projectJourney,
       coachHistory: null,
     };
+    latestHubContext = hubState;
+    sidebarProvider?.refresh?.();
 
     if (syncHub) {
       const store = context?.globalState?.get?.(MAIN_FOLDER_PERMISSIONS_KEY, {}) || {};
@@ -417,7 +482,8 @@ function activate(context, options = {}) {
             : { allowed: false, useHiddenFallback: false });
 
       if (perm.allowed || perm.useHiddenFallback) {
-        const analysis = analyzeEntries(entries, currentResolved.config);
+        const visibleDir = getActiveVisibleReportsDir();
+        const savedReportsIndex = await readReportsIndex(visibleDir).catch(() => null);
         const apStatus = autopilotRunner ? autopilotRunner.getStatus() : null;
         const apProfile = autopilotRunner ? autopilotRunner.getProfile() : null;
         await syncMasterHub({
@@ -432,10 +498,13 @@ function activate(context, options = {}) {
           organizedChats,
           gapReport,
           behaviorProfile,
+          projectJourney,
+          savedReportsIndex,
           onlineStatus: {
             enabled: currentResolved.config.online?.enabled === true,
             allowPluginLookup: currentResolved.config.online?.allowPluginLookup === true,
             allowAiCoach: currentResolved.config.online?.allowAiCoach === true,
+            cachedCount: Object.keys(cache.plugins || {}).length,
           },
           config: currentResolved.config,
           autopilotStatus: apStatus,
@@ -698,6 +767,7 @@ function activate(context, options = {}) {
   const dashboardController = createDashboardController({
     getWorkspaceRoot: getPrimaryWorkspaceRoot,
     getGlobalStoreDir: getActiveGlobalStoreDir,
+    getVisibleReportsDir: getActiveVisibleReportsDir,
     getResolvedConfig: () => currentResolved,
     outputChannel,
     clock,
@@ -718,9 +788,16 @@ function activate(context, options = {}) {
       if (statusBarHud) {
         statusBarHud.refresh().catch(() => {});
       }
+      sidebarProvider?.refresh?.();
     },
     onChooseNotepadFile: () => runChooseNotepadFile(),
     onSetOnlineApiKey: runSetOnlineApiKey,
+    onToggleOnlineMode: () => runToggleOnlineMode(),
+    onChooseReportsFolder: () => runChooseReportsFolder(),
+    onOpenReportsFolder: () => runOpenReportsFolder(),
+    onOpenReportFile: (fp) => runOpenReportFile(fp),
+    onRevealReportFile: (fp) => runRevealReportFile(fp),
+    onReportExported: (info) => mirrorExportToVisibleHub(info),
     collectHubContextFn: collectWorkspaceHubState,
     onSaveAutopilotProfile: async (profileInput) => {
       if (autopilotRunner) {
@@ -751,6 +828,309 @@ function activate(context, options = {}) {
     redactor,
     fetchFn: options.fetchFn || null,
   });
+
+  let latestHubContext = null;
+  let enrichmentBusy = false;
+  let enrichmentTimer = null;
+  let telemetryWatcher = null;
+  const attemptedEnrichIds = new Set();
+
+  const sidebarProvider = createSidebarProvider({
+    vscodeApi: vscode,
+    getConfig: () => currentResolved.config,
+    getIsTrusted: () => vscode.workspace.isTrusted === true,
+    getWorkspaceRoot: getPrimaryWorkspaceRoot,
+    getHubContext: () => latestHubContext,
+    getVisibleReportsDir: getActiveVisibleReportsDir,
+  });
+
+  async function resolveAllowedReportTarget(rawFilePath) {
+    if (typeof rawFilePath !== 'string' || !rawFilePath.trim() || /[\0\r\n]/.test(rawFilePath)) {
+      throw new Error('Invalid report path.');
+    }
+    const candidate = path.resolve(rawFilePath.trim());
+    const realTarget = await fs.realpath(candidate);
+    const cmpTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+
+    const visibleDir = getActiveVisibleReportsDir();
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    const allowedRoots = [visibleDir];
+    if (workspaceRoot) {
+      allowedRoots.push(path.join(workspaceRoot, '.vibelog'));
+    }
+
+    for (const rootDir of allowedRoots) {
+      try {
+        const realRoot = await fs.realpath(path.resolve(rootDir));
+        const cmpRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+        const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : `${cmpRoot}${path.sep}`;
+        if (cmpTarget === cmpRoot || cmpTarget.startsWith(prefix)) {
+          return realTarget;
+        }
+      } catch {
+        // root directory may not exist yet
+      }
+    }
+
+    throw new Error('Blocked opening path outside VibeLog Visible Reports Hub or .vibelog.');
+  }
+
+  async function runOpenReportsFolder() {
+    refreshConfig(false);
+    const visibleDir = getActiveVisibleReportsDir();
+    await fs.mkdir(visibleDir, { recursive: true });
+    if (typeof vscode.env?.openExternal === 'function' && typeof vscode.Uri?.file === 'function') {
+      await vscode.env.openExternal(vscode.Uri.file(visibleDir));
+    }
+    return visibleDir;
+  }
+
+  async function runChooseReportsFolder() {
+    if (typeof vscode.window?.showOpenDialog !== 'function') {
+      vscode.window.showWarningMessage('VibeLog: Folder picker API is unavailable.');
+      return null;
+    }
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      openLabel: 'Use as VibeLog Visible Reports Folder',
+    });
+    const nextDir = picked && picked[0] && picked[0].fsPath ? picked[0].fsPath : null;
+    if (!nextDir) return null;
+    const validation = resolveConfig({
+      isTrusted: true,
+      userSettings: { reports: { visibleDir: nextDir } },
+    });
+    if (validation.warnings.length > 0 || !validation.config.reports?.visibleDir) {
+      vscode.window.showWarningMessage(
+        validation.warnings[0] || 'Selected Reports folder must be a local absolute directory.'
+      );
+      return null;
+    }
+    await updateUserSettingsInVscode({ reports: { visibleDir: validation.config.reports.visibleDir } });
+    refreshConfig(false);
+    sidebarProvider.refresh();
+    await dashboardController.refreshIfOpen().catch(() => {});
+    vscode.window.showInformationMessage(`VibeLog Visible Reports Folder set to ${nextDir}`);
+    return nextDir;
+  }
+
+  async function runOpenReportFile(filePath) {
+    const safeTarget = await resolveAllowedReportTarget(filePath);
+    if (typeof vscode.env?.openExternal === 'function' && typeof vscode.Uri?.file === 'function') {
+      await vscode.env.openExternal(vscode.Uri.file(safeTarget));
+    }
+    return safeTarget;
+  }
+
+  async function runRevealReportFile(filePath) {
+    const safeTarget = await resolveAllowedReportTarget(filePath);
+    if (typeof vscode.commands?.executeCommand === 'function' && typeof vscode.Uri?.file === 'function') {
+      await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(safeTarget));
+    } else if (typeof vscode.env?.openExternal === 'function' && typeof vscode.Uri?.file === 'function') {
+      await vscode.env.openExternal(vscode.Uri.file(path.dirname(safeTarget)));
+    }
+    return safeTarget;
+  }
+
+  async function runToggleOnlineMode() {
+    refreshConfig(false);
+    const nextEnabled = !(currentResolved.config.online?.enabled === true);
+    await updateUserSettingsInVscode({ online: { enabled: nextEnabled } });
+    refreshConfig(false);
+    sidebarProvider.refresh();
+    await dashboardController.refreshIfOpen().catch(() => {});
+    vscode.window.showInformationMessage(
+      nextEnabled
+        ? 'VibeLog switched to Online Enhanced Mode (opt-in features unlocked).'
+        : 'VibeLog switched to Offline Mode (100% local, zero network calls).'
+    );
+    return { enabled: nextEnabled };
+  }
+
+  async function mirrorExportToVisibleHub({ projectName, type, ext = null, content }) {
+    refreshConfig(false);
+    const visibleDir = getActiveVisibleReportsDir();
+    const saved = await saveReportToVisibleHub({
+      visibleDir,
+      projectName: projectName || path.basename(getPrimaryWorkspaceRoot() || 'Workspace'),
+      type,
+      ext,
+      content,
+      redactor,
+      clock,
+    });
+    sidebarProvider.refresh();
+    if (currentResolved.config.reports?.autoOpenToast !== false) {
+      void Promise.resolve(
+        vscode.window.showInformationMessage(
+          `VibeLog: Saved ${saved.record.fileName} to ${saved.visibleDir}`,
+          'Open File',
+          'Open Reports Folder'
+        )
+      )
+        .then((choice) => {
+          if (choice === 'Open File') {
+            void runOpenReportFile(saved.record.filePath).catch(() => {});
+          } else if (choice === 'Open Reports Folder') {
+            void runOpenReportsFolder().catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+    return saved;
+  }
+
+  async function runLiveEnrichmentScan() {
+    if (enrichmentBusy || vscode.workspace.isTrusted !== true) {
+      return 0;
+    }
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    if (!workspaceRoot) {
+      return 0;
+    }
+    enrichmentBusy = true;
+    try {
+      const { telemetryPath } = getTelemetryPaths(workspaceRoot);
+      const rawRecords = await readRawTelemetryRecords(telemetryPath).catch(() => []);
+      if (rawRecords.length === 0) return 0;
+
+      const enrichedIds = new Set(
+        rawRecords.filter((r) => r.event_type === 'enrichment').map((r) => r.entry_id)
+      );
+      const entries = await readEntries(workspaceRoot).catch(() => []);
+      const targets = entries
+        .filter((e) => {
+          if (!e || e.capture_source !== 'mcp') return false;
+          if (enrichedIds.has(e.entry_id) || attemptedEnrichIds.has(e.entry_id)) return false;
+          const missingPlugins =
+            !e.plugins?.active_plugins?.length && !e.plugins?.activated_in_session?.length;
+          const missingFiles = !e.git?.files_touched?.length;
+          const missingDiagAfter = !e.diagnostics?.after?.length;
+          return missingPlugins || missingFiles || missingDiagAfter;
+        })
+        .slice(-10);
+
+      if (targets.length === 0) return 0;
+
+      const [activePlugins, gitEnd, diagAfter] = await Promise.all([
+        Promise.resolve(getActiveThirdPartyPluginIds({ vscodeApi: vscode, isTrusted: true })),
+        captureGitEnd(workspaceRoot, null, { isTrusted: true }).catch(() => null),
+        Promise.resolve(collectDiagnosticsSnapshot(workspaceRoot)),
+      ]);
+      const diagDiff = diffDiagnosticSnapshots([], diagAfter, workspaceRoot);
+      const activeDoc = vscode.window?.activeTextEditor?.document;
+      const activeRelFile =
+        activeDoc?.uri?.fsPath ? normalizeRelativePath(activeDoc.uri.fsPath, workspaceRoot) : null;
+      const activeLang = activeDoc?.languageId || null;
+
+      let count = 0;
+      if (attemptedEnrichIds.size > 500) {
+        attemptedEnrichIds.clear();
+      }
+      for (const entry of targets) {
+        attemptedEnrichIds.add(entry.entry_id);
+        const includeAddedCounts = entry.rating === 'failed' || entry.rating === 'partly';
+        const res = await appendEnrichmentUpdate(
+          workspaceRoot,
+          entry.entry_id,
+          {
+            ...(activeRelFile ? { active_file: activeRelFile } : {}),
+            ...(activeLang ? { language: activeLang } : {}),
+            git: gitEnd
+              ? {
+                  branch: entry.git?.branch || gitEnd.branch,
+                  files_touched: entry.git?.files_touched?.length
+                    ? entry.git.files_touched
+                    : gitEnd.files_touched,
+                  lines_added: entry.git?.lines_added ?? gitEnd.lines_added,
+                  lines_removed: entry.git?.lines_removed ?? gitEnd.lines_removed,
+                }
+              : undefined,
+            diagnostics: {
+              after: diagAfter,
+              errors_fixed: entry.diagnostics?.errors_fixed || 0,
+              errors_added:
+                entry.diagnostics?.errors_added > 0
+                  ? entry.diagnostics.errors_added
+                  : includeAddedCounts
+                    ? diagDiff.errors_added
+                    : 0,
+              error_codes_added:
+                entry.diagnostics?.error_codes_added?.length > 0
+                  ? entry.diagnostics.error_codes_added
+                  : includeAddedCounts
+                    ? diagDiff.error_codes_added
+                    : [],
+              diagnostic_sources_fixed: entry.diagnostics?.diagnostic_sources_fixed || {},
+              diagnostic_sources_added:
+                Object.keys(entry.diagnostics?.diagnostic_sources_added || {}).length > 0
+                  ? entry.diagnostics.diagnostic_sources_added
+                  : diagDiff.diagnostic_sources_added,
+            },
+            plugins: {
+              active_plugins: activePlugins,
+            },
+          },
+          { redactor, clock }
+        ).catch((err) => {
+          outputChannel.appendLine(`[enrichment-error] ${err?.message || String(err)}`);
+          return null;
+        });
+        if (res && !res.skipped) {
+          count += 1;
+        }
+      }
+
+      if (count > 0) {
+        await refreshAfterTelemetryChange().catch(() => {});
+        await dashboardController.refreshIfOpen({ invalidateHubCache: true }).catch(() => {});
+        sidebarProvider.refresh();
+      }
+      return count;
+    } finally {
+      enrichmentBusy = false;
+    }
+  }
+
+  function syncTelemetryEnrichmentWatcher() {
+    if (telemetryWatcher && typeof telemetryWatcher.dispose === 'function') {
+      telemetryWatcher.dispose();
+      telemetryWatcher = null;
+    }
+    if (enrichmentTimer) {
+      clearTimeout(enrichmentTimer);
+      enrichmentTimer = null;
+    }
+    const workspaceRoot = getPrimaryWorkspaceRoot();
+    if (
+      !workspaceRoot ||
+      vscode.workspace.isTrusted !== true ||
+      typeof vscode.workspace?.createFileSystemWatcher !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const pattern =
+        typeof vscode.RelativePattern === 'function'
+          ? new vscode.RelativePattern(path.join(workspaceRoot, '.vibelog'), 'telemetry.jsonl')
+          : path.join(workspaceRoot, '.vibelog', 'telemetry.jsonl');
+      const scheduleEnrich = () => {
+        if (enrichmentTimer) clearTimeout(enrichmentTimer);
+        enrichmentTimer = setTimeout(() => {
+          enrichmentTimer = null;
+          void runLiveEnrichmentScan().catch(() => {});
+        }, 350);
+        if (typeof enrichmentTimer.unref === 'function') enrichmentTimer.unref();
+      };
+      telemetryWatcher = vscode.workspace.createFileSystemWatcher(pattern);
+      telemetryWatcher?.onDidChange?.(scheduleEnrich);
+      telemetryWatcher?.onDidCreate?.(scheduleEnrich);
+    } catch {
+      // mock environment without file watcher
+    }
+  }
 
   statusBarHud = new StatusBarHud({
     sessionManager,
@@ -1294,9 +1674,24 @@ function activate(context, options = {}) {
     await statusBarHud.setExportingState(true);
     try {
       const entries = await readEntries(workspaceRoot);
+      const hub = await collectWorkspaceHubState({ workspaceRoot, entries, syncHub: false }).catch(
+        () => null
+      );
       const result = await exportReportBundle(workspaceRoot, entries, currentResolved.config, {
         clock,
+        projectJourney: hub?.projectJourney || null,
       });
+      try {
+        const mdText = await fs.readFile(path.join(result.bundleDir, 'report.md'), 'utf8');
+        await mirrorExportToVisibleHub({
+          projectName: path.basename(workspaceRoot),
+          type: 'markdown',
+          content: mdText,
+        });
+        await dashboardController.refreshIfOpen().catch(() => {});
+      } catch {
+        // do not fail bundle export if visible hub mirror warns
+      }
       vscode.window.showInformationMessage(
         `VibeLog exported report bundle (${result.writtenFiles.length} files) to ${result.bundleDir}`
       );
@@ -1686,14 +2081,30 @@ function activate(context, options = {}) {
       organizedChats,
       gapReport,
       behaviorProfile,
+      projectJourney: hub?.projectJourney || null,
       config: currentResolved.config,
       redactor,
       clock,
     });
+    let visibleReport = null;
+    try {
+      const pptxBytes = await fs.readFile(res.outputPath);
+      visibleReport = await mirrorExportToVisibleHub({
+        projectName: path.basename(workspaceRoot),
+        type: 'pptx',
+        content: pptxBytes,
+      });
+      await dashboardController.refreshIfOpen().catch(() => {});
+    } catch {
+      // ignore visible mirror error on strict custom path tests
+    }
     vscode.window.showInformationMessage(
       `VibeLog: Exported ${res.slideCount}-slide PowerPoint deck to ${res.outputPath}`
     );
-    return res;
+    return {
+      ...res,
+      visibleReportPath: visibleReport?.record?.filePath || null,
+    };
   }
 
   async function runToggleAutopilot() {
@@ -1758,13 +2169,26 @@ function activate(context, options = {}) {
 
   refreshConfig(true);
   sessionManager.syncMonitors();
+  syncTelemetryEnrichmentWatcher();
   void autopilotRunner.refreshProfile();
+  if (typeof vscode.window?.registerTreeDataProvider === 'function') {
+    vscode.window.registerTreeDataProvider('vibelog.sidebarView', sidebarProvider);
+  }
 
   const cleanupBundle = {
     dispose: () => {
       activeRedactors.delete(redactor);
       activeDisposables.delete(cleanupBundle);
       activeAutopilotRunners.delete(autopilotRunner);
+      if (enrichmentTimer) {
+        clearTimeout(enrichmentTimer);
+        enrichmentTimer = null;
+      }
+      if (telemetryWatcher && typeof telemetryWatcher.dispose === 'function') {
+        telemetryWatcher.dispose();
+        telemetryWatcher = null;
+      }
+      sidebarProvider.dispose();
       void autopilotRunner?.flushAndDispose?.();
       promptBar.dispose();
       statusBarHud.dispose();
@@ -1793,7 +2217,9 @@ function activate(context, options = {}) {
     vscode.workspace.onDidGrantWorkspaceTrust(() => {
       refreshConfig(true);
       sessionManager.syncMonitors();
+      syncTelemetryEnrichmentWatcher();
       autopilotRunner?.syncWatchers();
+      void runLiveEnrichmentScan().catch(() => {});
       void syncTrustedWorkspaceToGlobal();
       dashboardController.refreshIfOpen({ invalidateHubCache: true }).catch(() => {});
       refreshAfterTelemetryChange().catch(() => {});
@@ -1803,11 +2229,19 @@ function activate(context, options = {}) {
         refreshConfig(true);
         sessionManager.syncMonitors();
         autopilotRunner?.syncWatchers();
+        sidebarProvider.refresh();
         dashboardController.refreshIfOpen().catch(() => {});
         refreshAfterTelemetryChange().catch(() => {});
       }
     }),
     vscode.commands.registerCommand('vibelog.start', runStartCommand),
+    vscode.commands.registerCommand('vibelog.toggleOnlineMode', runToggleOnlineMode),
+    vscode.commands.registerCommand('vibelog.openProjectJourney', () =>
+      dashboardController.openDashboard({ initialTab: 'journey' })
+    ),
+    vscode.commands.registerCommand('vibelog.openReportsFolder', runOpenReportsFolder),
+    vscode.commands.registerCommand('vibelog.chooseReportsFolder', runChooseReportsFolder),
+    vscode.commands.registerCommand('vibelog.openSavedReport', runOpenReportFile),
     vscode.commands.registerCommand('vibelog.toggleAutopilot', runToggleAutopilot),
     vscode.commands.registerCommand('vibelog.revokeMainFolderPermission', runManageMainFolderPermission),
     vscode.commands.registerCommand('vibelog.openMistakeLab', () =>
@@ -1853,8 +2287,9 @@ function activate(context, options = {}) {
     })
   );
 
-  // Non-blocking startup status refresh, global sync, & first-run onboarding AFTER all commands are registered
+  // Non-blocking startup status refresh, live MCP enrichment pass, global sync, & first-run onboarding AFTER all commands are registered
   void syncTrustedWorkspaceToGlobal().then(() => refreshAfterTelemetryChange()).catch(() => {});
+  void runLiveEnrichmentScan().catch(() => {});
   void runOnboarding(context, actionRouter, {
     vscodeApi: vscode,
     onOpenPromptBar: () => promptBar.show(),

@@ -17,6 +17,70 @@ const HISTOGRAM_LABELS = [
   '>= +5',
 ];
 
+const FAILURE_CLASSIFIERS = Object.freeze([
+  {
+    code: 'GIT_TLS_OR_PUSH',
+    label: 'Git TLS / Push / Remote Auth Failure',
+    regex:
+      /(\bschannel\b|SEC_E_UNTRUSTED_ROOT|git\s+push\s+failed|remote\s+rejected|authentication\s+failed|failed\s+to\s+push\s+some\s+refs|could\s+not\s+read\s+from\s+remote|ssl\s+certificate\s+problem)/i,
+  },
+  {
+    code: 'TEST_FAILURE',
+    label: 'Test Suite Failure',
+    regex:
+      /(pytest[^\n]*failed|npm\s+test[^\n]*fail|\bfail\s+[1-9]\d*\b|AssertionError|\bAssertion\s+failed\b)/i,
+  },
+  {
+    code: 'BUILD_OR_SYNTAX',
+    label: 'Build / Syntax / Missing Module Error',
+    regex:
+      /(\bSyntaxError\b|\bBuild\s+failed\b|\btsc\b[^\n]*error|\bModuleNotFoundError\b|Cannot\s+find\s+module|ERR_MODULE_NOT_FOUND)/i,
+  },
+  {
+    code: 'RUNTIME_OR_PERMISSION',
+    label: 'Runtime / File Permission / Lock Error',
+    regex:
+      /(\bEPERM\b|\bEBUSY\b|\bENOENT\b|\bEACCES\b|\bTypeError\b|\bReferenceError\b|\bRangeError\b)/,
+  },
+]);
+
+/**
+ * Deterministically classifies a low-scoring or failed session from its redacted
+ * output, summary, or notes when structured editor diagnostics are absent.
+ *
+ * @param {Record<string, any>} entry
+ * @returns {{ code: string, label: string, matched: string } | null}
+ */
+function classifySessionFailure(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return null;
+  }
+  const notesText = Array.isArray(entry.notes)
+    ? entry.notes.map((n) => (typeof n?.text === 'string' ? n.text : '')).join('\n')
+    : '';
+  const text = [
+    typeof entry.output === 'string' ? entry.output : '',
+    typeof entry.summary === 'string' ? entry.summary : '',
+    notesText,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  if (!text.trim()) {
+    return null;
+  }
+  for (const rule of FAILURE_CLASSIFIERS) {
+    const match = rule.regex.exec(text);
+    if (match) {
+      return {
+        code: rule.code,
+        label: rule.label,
+        matched: match[0],
+      };
+    }
+  }
+  return null;
+}
+
 function tokenizeForRetry(text, prefixChars = 2000) {
   if (typeof text !== 'string' || text.length === 0) {
     return new Set();
@@ -535,13 +599,17 @@ function analyzeEntries(entries = [], configInput = DEFAULT_CONFIG, options = {}
     const distinctTags = Array.from(
       new Set((e.tags || []).filter((t) => typeof t === 'string' && t.trim().length > 0))
     );
+    const classifiedFailure =
+      distinctCodes.length === 0 && distinctTags.length === 0 ? classifySessionFailure(e) : null;
 
     const categories =
       distinctCodes.length > 0
         ? distinctCodes
         : distinctTags.length > 0
           ? distinctTags
-          : ['Uncategorized'];
+          : classifiedFailure
+            ? [classifiedFailure.code]
+            : ['Uncategorized'];
 
     const share = pointsLost / categories.length;
     for (const cat of categories) {
@@ -660,9 +728,11 @@ function analyzeEntries(entries = [], configInput = DEFAULT_CONFIG, options = {}
 }
 
 module.exports = {
+  FAILURE_CLASSIFIERS,
   HISTOGRAM_LABELS,
   addDaysToDateKey,
   analyzeEntries,
+  classifySessionFailure,
   dateKeyToUtcDays,
   jaccardSimilarity,
   scoreEntry,

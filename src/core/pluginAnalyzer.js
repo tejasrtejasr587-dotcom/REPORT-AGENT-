@@ -500,6 +500,7 @@ function buildPluginIntelligenceReport({
         ? entry.plugins.activated_in_session
         : []),
       ...(Array.isArray(entry.plugins?.active_at_end) ? entry.plugins.active_at_end : []),
+      ...(Array.isArray(entry.plugins?.active_plugins) ? entry.plugins.active_plugins : []),
     ]);
     const activeSet = new Set(activatedList.map((id) => id.toLowerCase()));
     const entryExts = collectEntryExtensions(entry);

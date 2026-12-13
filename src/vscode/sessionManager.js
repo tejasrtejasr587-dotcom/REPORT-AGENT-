@@ -320,18 +320,24 @@ function createSessionManager({
     }
   }
 
-  async function startSession({
-    workspaceRoot,
-    workspaceName,
-    isTrusted,
-    prompt,
-    tags = [],
-    model = null,
-    activeFile = null,
-    language = null,
-  }) {
+  async function startSession(opts = {}) {
+    const workspaceRoot = resolveWorkspaceRoot(opts.workspaceRoot);
+    const isTrusted = resolveIsTrusted(opts.isTrusted);
+    const workspaceName = resolveWorkspaceName(opts.workspaceName, workspaceRoot);
+    const prompt = opts.prompt || '';
+    const tags = Array.isArray(opts.tags) ? opts.tags : [];
+    const model = opts.model ?? null;
+    const activeFile = opts.activeFile ?? null;
+    const language = opts.language ?? null;
+    const captureSource =
+      typeof opts.capture_source === 'string' && opts.capture_source.trim()
+        ? opts.capture_source.trim()
+        : 'session';
     if (!isTrusted) {
       throw new Error('Cannot start VibeLog session in an untrusted workspace');
+    }
+    if (!workspaceRoot) {
+      throw new Error('Open a workspace folder before starting a VibeLog session');
     }
 
     const entryId = `vl_${crypto.randomUUID()}`;
@@ -364,7 +370,7 @@ function createSessionManager({
         workspace_name: workspaceName || path.basename(workspaceRoot),
         active_file: normalizedActiveFile,
         language,
-        capture_source: 'session',
+        capture_source: captureSource,
         git: gitStart,
         diagnostics: {
           before: diagBefore,
@@ -399,6 +405,7 @@ function createSessionManager({
       tags: record.tags,
       ide: record.ide,
       model: record.model,
+      capture_source: captureSource,
       workspace_name: record.workspace_name,
       active_file: record.active_file,
       language: record.language,
@@ -455,16 +462,20 @@ function createSessionManager({
     });
   }
 
-  async function endSession({
-    workspaceRoot,
-    isTrusted,
-    config,
-    output = '',
-    rating = null,
-    tags = null,
-  }) {
+  async function endSession(opts = {}) {
+    const workspaceRoot = resolveWorkspaceRoot(opts.workspaceRoot);
+    const isTrusted = resolveIsTrusted(opts.isTrusted);
+    const config = resolveConfigValue(opts.config);
+    const output = opts.output !== undefined ? opts.output : opts.summary || '';
+    const rating = opts.rating !== undefined ? opts.rating : null;
+    const ratingSource = opts.rating_source ?? 'user';
+    const summary = typeof opts.summary === 'string' && opts.summary.trim() ? opts.summary.trim() : null;
+    const tags = opts.tags !== undefined ? opts.tags : null;
     if (!isTrusted) {
       throw new Error('Cannot end VibeLog session in an untrusted workspace');
+    }
+    if (!workspaceRoot) {
+      throw new Error('Open a workspace folder before ending a VibeLog session');
     }
 
     const active = workspaceState ? workspaceState.get(ACTIVE_SESSION_KEY, null) : null;
@@ -561,7 +572,7 @@ function createSessionManager({
         workspace_name: active.workspace_name,
         active_file: active.active_file,
         language: active.language,
-        capture_source: 'session',
+        capture_source: opts.capture_source || active.capture_source || 'session',
         git: gitEnd,
         diagnostics: diagDiff,
         plugins: {
@@ -570,7 +581,9 @@ function createSessionManager({
           activated_in_session: activatedInSession,
         },
         output,
+        summary,
         rating,
+        rating_source: ratingSource,
         score: scored.score,
         score_breakdown: scored.score_breakdown,
         flags: { vague: isVague, retry: isRetry },
@@ -802,12 +815,25 @@ function createSessionManager({
       session_id: active.session_id,
       started_at: active.started_at,
       prompt: active.prompt || '',
+      capture_source: active.capture_source || 'session',
+      activeFile: active.active_file || null,
       elapsedSec,
       liveErrorsDelta,
       notesCount: active.notesCount || 0,
       lastSeenHeadSha: active.lastSeenHeadSha || null,
       isRetryLikely: false,
     };
+  }
+
+  async function discardActiveSession() {
+    if (workspaceState) {
+      await workspaceState.update(ACTIVE_SESSION_KEY, undefined);
+    }
+    clearCommitTimer();
+    clearIdleTimer();
+    if (_monitorsStarted) {
+      syncMonitors();
+    }
   }
 
   function dispose() {
@@ -818,6 +844,7 @@ function createSessionManager({
 
   return {
     appendNote,
+    discardActiveSession,
     dispose,
     endSession,
     endWithOutcome,

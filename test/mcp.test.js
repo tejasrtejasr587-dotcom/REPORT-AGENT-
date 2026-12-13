@@ -300,3 +300,67 @@ test('MCP server supports optional chat_thread_id, chat_title, and expected_outc
     await removeTempDir(ws);
   }
 });
+
+test('MCP server auto-captures git branch, files_touched, and lines diff in trusted Git repos', async () => {
+  const { execFileSync } = require('node:child_process');
+  const ws = await createTempWorkspace();
+  try {
+    execFileSync('git', ['init'], { cwd: ws, windowsHide: true });
+    execFileSync('git', ['config', 'user.email', 'test@vibelog.local'], { cwd: ws, windowsHide: true });
+    execFileSync('git', ['config', 'user.name', 'VibeLog Test'], { cwd: ws, windowsHide: true });
+    await fs.writeFile(path.join(ws, 'init.js'), 'const a = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'init.js'], { cwd: ws, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: ws, windowsHide: true });
+
+    await fs.mkdir(path.join(ws, 'src'), { recursive: true });
+    await fs.writeFile(path.join(ws, 'src', 'feature.js'), 'module.exports = { ok: true };\n', 'utf8');
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const outLines = collectLines(stdout);
+
+    const server = createMcpServer({
+      workspaceRoot: ws,
+      isTrusted: true,
+      userSettings: { capture: { mcpEnabled: true } },
+      stdin,
+      stdout,
+      stderr,
+    });
+    server.start();
+
+    stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: {
+          name: 'vibelog_log_interaction',
+          arguments: {
+            prompt: 'Implement src/feature.js cleanly',
+            output: 'Added src/feature.js cleanly',
+            rating: 'worked',
+          },
+        },
+      })}\n`
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    await server.whenIdle();
+    await server.shutdown();
+
+    const resp = JSON.parse(outLines[0]);
+    assert.equal(resp.result.isError, false);
+    const payload = JSON.parse(resp.result.content[0].text);
+    assert.ok(payload.branch);
+    assert.ok(Array.isArray(payload.files_touched) && payload.files_touched.includes('src/feature.js'));
+
+    const entries = await readEntries(ws);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].git.branch, payload.branch);
+    assert.ok(entries[0].git.files_touched.includes('src/feature.js'));
+    assert.equal(entries[0].active_file, 'src/feature.js');
+  } finally {
+    await removeTempDir(ws);
+  }
+});

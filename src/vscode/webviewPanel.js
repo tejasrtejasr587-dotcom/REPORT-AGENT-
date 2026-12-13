@@ -12,7 +12,7 @@ const { ALLOWED_THEMES, resolveConfig } = require('../core/config');
 const { buildDashboardHtml } = require('../core/dashboardHtml');
 const { exportReportBundle, generateSummaryText, saveSingleChartAsset } = require('../core/export');
 const { analyzeProjectGaps } = require('../core/gapAnalyzer');
-const { savePastedPngAttachment } = require('../core/media');
+const { assertPathInsideDir, savePastedPngAttachment } = require('../core/media');
 const { answerOfflineChat } = require('../core/offlineChat');
 const {
   fetchOpenVsxMetadata,
@@ -22,6 +22,8 @@ const {
 } = require('../core/onlineService');
 const { buildPluginIntelligenceReport } = require('../core/pluginAnalyzer');
 const { buildCopyPasteReport, exportPresentationPptx } = require('../core/presentationExport');
+const { analyzeProjectJourney } = require('../core/projectJourney');
+const { readReportsIndex, resolveVisibleReportsDir } = require('../core/reportsHub');
 const { searchAll } = require('../core/searchEngine');
 const {
   appendExpectedOutcomeUpdate,
@@ -52,6 +54,7 @@ function normalizeEndpointInput(raw) {
 function createDashboardController({
   getWorkspaceRoot,
   getGlobalStoreDir = null,
+  getVisibleReportsDir = null,
   getResolvedConfig,
   outputChannel,
   clock = createClock(),
@@ -68,6 +71,12 @@ function createDashboardController({
   onStartLiveAutopilot = null,
   getAutopilotStateFn = null,
   onSyncBehaviorAgents = null,
+  onToggleOnlineMode = null,
+  onChooseReportsFolder = null,
+  onOpenReportsFolder = null,
+  onOpenReportFile = null,
+  onRevealReportFile = null,
+  onReportExported = null,
   redactor = null,
   fetchFn = null,
 }) {
@@ -213,6 +222,23 @@ function createDashboardController({
       liveTrusted,
       useCached: useCachedProjectHub,
     });
+    const projectJourney =
+      useCachedProjectHub && cachedHubContext?.projectJourney
+        ? cachedHubContext.projectJourney
+        : analyzeProjectJourney({
+            entries,
+            analysis,
+            projectXray: activeProjectXray,
+            clock,
+          });
+    const visibleReportsDir =
+      typeof getVisibleReportsDir === 'function'
+        ? getVisibleReportsDir()
+        : resolveVisibleReportsDir(config);
+    const savedReportsIndex = await readReportsIndex(visibleReportsDir).catch(() => ({
+      schema_version: 1,
+      reports: [],
+    }));
 
     let hasApiKey = false;
     if (secretStorage && typeof secretStorage.get === 'function') {
@@ -263,6 +289,7 @@ function createDashboardController({
         allowPluginLookup: config.online?.allowPluginLookup === true,
         allowAiCoach: config.online?.allowAiCoach === true,
         hasApiKey,
+        cachedCount: Object.keys(cache.plugins || {}).length,
       },
       config,
       initialTab: requestedTab,
@@ -272,6 +299,9 @@ function createDashboardController({
       organizedChats,
       gapReport,
       behaviorProfile,
+      projectJourney,
+      savedReportsIndex,
+      visibleReportsDir,
       autopilotProfile: autopilotState?.profile || null,
       autopilotStatus: autopilotState?.status || null,
       scopeState: {
@@ -358,6 +388,65 @@ function createDashboardController({
       return;
     }
 
+    if (msg.type === 'toggleOnlineMode') {
+      let enabledNext = false;
+      if (typeof onToggleOnlineMode === 'function') {
+        const res = await onToggleOnlineMode();
+        enabledNext = Boolean(res?.enabled);
+      } else if (typeof updateUserSettingsFn === 'function') {
+        const curr = Boolean(getResolvedConfig()?.config?.online?.enabled);
+        enabledNext = !curr;
+        await updateUserSettingsFn({ online: { enabled: enabledNext } });
+        onConfigUpdated?.();
+      }
+      await renderPanel();
+      await postToWebview({
+        type: 'onlineModeChanged',
+        enabled: enabledNext,
+        label: enabledNext ? 'Mode: Online Enhanced' : 'Mode: Offline (100% Local)',
+      });
+      return;
+    }
+
+    if (msg.type === 'chooseReportsFolder') {
+      if (typeof onChooseReportsFolder === 'function') {
+        const nextDir = await onChooseReportsFolder();
+        if (nextDir) {
+          await renderPanel();
+          await postToWebview({ type: 'reportsFolderUpdated', visibleDir: nextDir });
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'openReportsFolder') {
+      if (typeof onOpenReportsFolder === 'function') {
+        await onOpenReportsFolder();
+      }
+      return;
+    }
+
+    if (msg.type === 'openReportFile') {
+      if (typeof msg.filePath === 'string' && typeof onOpenReportFile === 'function') {
+        await onOpenReportFile(msg.filePath);
+      }
+      return;
+    }
+
+    if (msg.type === 'revealReportInExplorer') {
+      if (typeof msg.filePath === 'string' && typeof onRevealReportFile === 'function') {
+        await onRevealReportFile(msg.filePath);
+      }
+      return;
+    }
+
+    if (msg.type === 'refreshJourney') {
+      cachedHubContext = null;
+      requestedTab = 'journey';
+      await renderPanel();
+      return;
+    }
+
     if (msg.type === 'saveSetupStudio') {
       if (!msg.settings || typeof msg.settings !== 'object' || typeof updateUserSettingsFn !== 'function') {
         await postToWebview({ type: 'setupSaved', ok: false, error: 'Setup settings unavailable.' });
@@ -383,6 +472,7 @@ function createDashboardController({
         ux: raw.ux,
         scoring: raw.scoring,
         storage: raw.storage,
+        ...(raw.reports && typeof raw.reports === 'object' ? { reports: raw.reports } : {}),
         online: {
           enabled: Boolean(raw.online?.enabled),
           allowPluginLookup: Boolean(raw.online?.allowPluginLookup),
@@ -409,6 +499,11 @@ function createDashboardController({
         ux: check.config.ux,
         scoring: check.config.scoring,
         storage: check.config.storage,
+        reports: {
+          ...(raw.reports && typeof raw.reports.autoOpenToast === 'boolean'
+            ? { autoOpenToast: check.config.reports.autoOpenToast }
+            : {}),
+        },
         online: check.config.online,
       });
       if (msg.autopilotProfile && typeof onSaveAutopilotProfile === 'function') {
@@ -664,7 +759,7 @@ function createDashboardController({
         liveTrusted,
         useCached: liveTrusted,
       });
-      const reports = await buildCopyPasteReport({
+        const reports = await buildCopyPasteReport({
         entries,
         analysis,
         projectXray: activeProjectXray,
@@ -673,6 +768,7 @@ function createDashboardController({
         organizedChats,
         gapReport,
         behaviorProfile,
+        projectJourney: liveTrusted ? cachedHubContext?.projectJourney || null : null,
         config,
         redactor,
       });
@@ -772,10 +868,47 @@ function createDashboardController({
         const result = await exportReportBundle(activeWorkspaceRoot, entries, config, {
           clock,
           pngAssets: msg.pngAssets,
+          projectJourney: cachedHubContext?.projectJourney || null,
         });
+        if (typeof onReportExported === 'function') {
+          try {
+            const mdText = await fsPromises.readFile(path.join(result.bundleDir, 'report.md'), 'utf8');
+            await onReportExported({
+              projectName: path.basename(activeWorkspaceRoot),
+              type: 'markdown',
+              content: mdText,
+              sourcePath: path.join(result.bundleDir, 'report.md'),
+            });
+            await renderPanel();
+          } catch {
+            // do not fail bundle export if mirror notification throws
+          }
+        }
         vscode.window.showInformationMessage(
           `VibeLog: Exported ${result.writtenFiles.length} files to ${result.bundleDir}`
         );
+      } else if (msg.type === 'saveProjectGoal') {
+        const rawGoal = typeof msg.goalText === 'string' ? msg.goalText.trim().slice(0, 2000) : '';
+        if (!redactor || typeof redactor.redactText !== 'function') {
+          throw new Error('Fail-closed policy: redactor unavailable for GOAL.md write.');
+        }
+        const scrubbedGoal = rawGoal ? (await redactor.redactText(rawGoal)).text.trim() : '';
+        const vibelogDir = assertPathInsideDir(
+          path.resolve(activeWorkspaceRoot),
+          path.join(path.resolve(activeWorkspaceRoot), '.vibelog')
+        );
+        const goalPath = assertPathInsideDir(vibelogDir, path.join(vibelogDir, 'GOAL.md'));
+        await fsPromises.mkdir(vibelogDir, { recursive: true });
+        await fsPromises.writeFile(goalPath, scrubbedGoal ? `${scrubbedGoal}\n` : '', 'utf8');
+        cachedHubContext = null;
+        requestedTab = 'journey';
+        await renderPanel();
+        await postToWebview({
+          type: 'projectGoalSaved',
+          ok: true,
+          goalText: scrubbedGoal,
+        });
+        vscode.window.showInformationMessage('VibeLog: Saved Final End-Product Goal to .vibelog/GOAL.md.');
       } else if (msg.type === 'rebuildGraph') {
         if (typeof collectHubContextFn === 'function') {
           const { entries } = await resolveEntriesAndStore(getResolvedConfig().config);
@@ -904,10 +1037,25 @@ function createDashboardController({
           organizedChats,
           gapReport,
           behaviorProfile,
+          projectJourney: cachedHubContext?.projectJourney || null,
           config,
           redactor,
           clock,
         });
+        if (typeof onReportExported === 'function') {
+          try {
+            const pptxBytes = await fsPromises.readFile(res.outputPath);
+            await onReportExported({
+              projectName: path.basename(activeWorkspaceRoot),
+              type: 'pptx',
+              content: pptxBytes,
+              sourcePath: res.outputPath,
+            });
+            await renderPanel();
+          } catch {
+            // do not fail PPTX export if visible mirror fails
+          }
+        }
         await postToWebview({
           type: 'pptxExportResult',
           ok: true,
